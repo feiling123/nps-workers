@@ -3,8 +3,8 @@
 # 用法：sh scripts/build-npc.sh <平台> <wss地址> <设备密钥64hex>
 #   平台：darwin-arm64 darwin-amd64 linux-amd64 linux-arm64
 #         windows-amd64 windows-arm64
-# 产物：build/npc/<平台>/npc[.exe]——运行无需任何参数，静默连接中继，
-#   目标地址由运行参数 -target 覆盖（默认 127.0.0.1:8080）。
+# 产物：build/npc/<平台>/npc[.exe]——-ws/-key 已注入可免传，静默连接；
+#   -target 必填（无默认值）。
 # 示例：
 #   sh scripts/build-npc.sh windows-amd64 wss://nps-relay.xxx.workers.dev <key>
 set -eu
@@ -34,5 +34,5 @@ CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
   go build -trimpath -ldflags "-s -w -X main.injectedURL=$URL -X main.injectedKey=$KEY" \
   -o "$OUT/npc$EXT" ./npc/relaydemo
 
-echo "已生成 $OUT/npc$EXT（$GOOS/$GOARCH，零参数静默连接 $URL）"
-echo "运行示例：./npc$EXT -target 127.0.0.1:8080"
+echo "已生成 $OUT/npc${EXT}（${GOOS}/${GOARCH}，-ws/-key 已注入，静默连接 ${URL}）"
+echo "运行示例：./npc${EXT} -target 127.0.0.1:8080（-target 必填，无默认值）"

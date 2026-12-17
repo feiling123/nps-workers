@@ -49,10 +49,10 @@ if [ "$HTTP_CODE" = "403" ]; then
   echo "请改用 macOS 应用 ⌘D 管理窗口创建设备后，再手动运行后续步骤；或对未设 ADMIN_KEY 的部署运行本脚本。"
   exit 1
 fi
-[ "$HTTP_CODE" = "204" ] || { echo "注册失败 http=$HTTP_CODE（部署地址是否正确？）"; exit 1; }
+[ "$HTTP_CODE" = "204" ] || { echo "注册失败 http=${HTTP_CODE}（部署地址是否正确？）"; exit 1; }
 
 echo "2/3 本地 npc 以 wss 接入…"
-"$LOGDIR/npc-relay-demo" -wss "wss://$HOST" -key "$KEY" -target "127.0.0.1:$ECHO_PORT" > "$LOGDIR/npc-cloud.log" 2>&1 &
+"$LOGDIR/npc-relay-demo" -ws "wss://$HOST" -key "$KEY" -target "127.0.0.1:$ECHO_PORT" > "$LOGDIR/npc-cloud.log" 2>&1 &
 NPC_PID=$!
 for _ in $(seq 1 100); do
     grep -q "^ready$" "$LOGDIR/npc-cloud.log" 2>/dev/null && break

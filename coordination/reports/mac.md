@@ -1,8 +1,8 @@
-批次 R09 / mac
+批次 R12D / mac
 状态 DONE
-改动 新增 macos/Presence.swift、macos/tests/PresenceTests.swift（未改其他文件）
-结果 Foundation 的 Presence.parse 严格解析监测清单：顶层恰两字段、每设备恰六字段，ID 32 位小写十六进制不重复，平台/架构合法，now_ms 与 last_seen_ms 为正整数且不倒置，samples 正整数，online 必须与 0≤差<15000 毫秒窗口判定一致，超 30 台或额外字段整体拒绝；无网络、无 UI、无持久化
-测试 swiftc 编译 Presence.swift+PresenceTests.swift 通过并运行：31 项通过 0 失败（5 接受含 0/14999/15000 边界与空清单 + 26 拒绝，退出码 0）；make 未执行（按卡）
-边界 Node 父程序双向 TLS、证书指纹派生 device_id 与 5 秒采集节奏不在本卡范围（只做清单解析）；清单无字节上限（契约未规定，未自造限制）
+改动 macos/README.md 新增「连接真实中继」一节（Pi 交付）；scripts/cloud-e2e.sh 由协调者移入并修正 -wss→-ws（协调者）
+结果 云端 E2E 脚本构建段与 RelayEndToEndTests 参数核对一致；macos/README.md 覆盖 RELAY_HOST 校验、TLS 自动开启、⌘D/⌘P 云端用法
+测试 协调者代跑：sh scripts/cloud-e2e.sh relay-demo.example.invalid（0/3 构建过、1/3 DNS 失败退出码 6，符合预期）；make preview + sh macos/build.sh 默认回环与 RELAY_HOST=relay-demo.example.invalid（TLS=true 注入验证）各一次，--smoke-test 均退出码 0
+边界 未连接真实域名；⌘D/⌘P 的云端交互待真实部署后实机复核
 阻塞 无
-日志 build/pi/mac/R09-presence.log
+日志 build/pi/mac/cloud-e2e-invalid.log

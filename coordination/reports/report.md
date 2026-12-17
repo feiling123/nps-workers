@@ -1,8 +1,8 @@
-批次 R09 / report
+批次 R12D / report
 状态 DONE
-改动 仅新增 npc/monitor/main.go、npc/monitor/main_test.go
-结果 前台监测客户端 monitor DIR：读取 server-ca.pem/device.pem/device.key/address.txt（仅回环或 RFC1918 私有 IPv4:端口，拒绝公网/DNS/URL/IPv6/非法端口），TLS1.3 双向证书验证、Proxy 显式 nil 禁代理、CheckRedirect 拒重定向，固定每 5 秒首条立即 POST https://地址/presence 仅 platform+architecture 两字段，只接受 204 且不读正文，单次超时 3 秒，Ctrl+C 正常停止，终端逐条显示成功/失败，无配置/控制/持久化/后台
-测试 GOCACHE="$PWD/build/pi/report/cache" GOPROXY=off go test -count=1 ./npc/monitor，通过 7、失败 0；另冒烟用法与缺材料错误路径（不触网）
-边界 TLS 握手、真实上报、204/重定向与 Ctrl+C 信号路径未单测（按卡不生成证书，留给协调者联调）
-阻塞 无
-日志 build/pi/report/test-r09.log
+改动 新增 docs/npc-build.md（Pi 交付，表格待填）；协调者回填六平台大小与 SHA-256，并修复 scripts/build-npc.sh 两处缺陷
+结果 源码核实发现真实 bug：npc 无 -wss 标志（仅 -ws，接受 wss://host）、-target 必填无默认值——README 与 cloud-e2e.sh 的 -wss 已由协调者改正，build-npc.sh 注释与全角括号变量名 bug（$EXT（ 被解析为未定义变量）一并修复
+测试 协调者代跑：六平台 build-npc.sh 全部退出码 0（CGO_ENABLED=0 纯静态，5.1–5.8MB）；产物 shasum 见 build/pi/report/npc-shasum.txt
+边界 未在真实 Windows/Linux 设备运行产物；开机自启仅文档建议
+阻塞 无（发现的问题已由协调者全部修复）
+日志 build/pi/report/build-*.log、npc-shasum.txt

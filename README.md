@@ -28,7 +28,7 @@ macOS 按 ⌘O 可打开设备状态报告窗口，导入 [本地 Worker 的只�
 
 ## 一键部署中继到 Cloudflare（Deploy Button）
 
-代码推送到 GitHub 后，用 Cloudflare 官方 Deploy Button 一键部署中继 Worker（浏览器内完成登录与部署，无需本机安装任何工具）：
+代码推送到 GitHub 后，用 Cloudflare 官方 Deploy Button 一键部署中继 Worker（浏览器内完成登录与部署，无需本机安装任何工具）。前置条件、命令行方式、`ADMIN_KEY` 启用与部署后验收见[云部署指南](docs/cloud-deploy.md)：
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/<你的用户名>/nps-workers)
 
@@ -40,7 +40,7 @@ macOS 按 ⌘O 可打开设备状态报告窗口，导入 [本地 Worker 的只�
 
 1. 注册设备指纹（密钥的 SHA256 全 64 位十六进制）：
    `curl -X POST -H 'content-type: application/json' -d '{"fingerprint":"<指纹>"}' https://<中继域名>/register/<device_id>`
-2. 设备端运行 npc：`npc-relay-demo -wss "wss://<中继域名>" -key <密钥> -target 127.0.0.1:<服务端口>`
+2. 设备端运行 npc：`npc-relay-demo -ws "wss://<中继域名>" -key <密钥> -target 127.0.0.1:<服务端口>`
 3. macOS 端：`RELAY_HOST=<中继域名> sh macos/build.sh`，打开“本机资料 → 网络代理…”（⌘P），粘贴设备密钥、注册指纹、启动代理。
 
 云端验收：`sh scripts/cloud-e2e.sh <中继域名>`（构建测试件 → 注册 → npc → SOCKS5/HTTP 全链路含 150KB 跨帧；日志在 build/cloud-e2e/）。
@@ -88,6 +88,7 @@ GOPROXY=off make local-capture
 - [cloud/worker](cloud/worker) 记录环境规划。[迁移](cloud/migrations)和[测试](cloud/tests)覆盖管理元数据、审计、迁移与本地恢复。
 - [shared](shared) 记录字段约定。[npc](npc) 包含离线清单、报告、前台监测与中继演示程序。
 - [开发计划](DEVELOPMENT_PLAN.md) · [需求规格](REQUIREMENTS.md) · [技术设计](TECHNICAL_DESIGN.md) · [首次验证](docs/verification.md) · [第二轮验证和容量预测](docs/verification-02.md)
+- [部署到 Cloudflare](docs/cloud-deploy.md) · [NPC 构建与设备端运行](docs/npc-build.md)
 
 ## macOS 桌面预览
 

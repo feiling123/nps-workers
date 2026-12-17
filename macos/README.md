@@ -8,6 +8,20 @@ AppKit 窗口中的 WKWebView 仅读取应用包内置的 dashboard.html 快照�
 
 也可运行 `make macos-preview`。要验证内置页面，执行 `"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test`。使用隐藏窗口加载 WKWebView，依次验证清单、搜索、详情、重置、账户演示、资源卡片及功能范围文字。成功返回 0，渲染超时返回非零。此检查不验证云端账户。
 
+## 连接真实中继
+
+在仓库根目录先运行 `make preview` 生成内置页面，再于构建时指定中继域名（例如 `relay.example.workers.dev`）：
+
+```sh
+RELAY_HOST=<workers.dev 域名> sh macos/build.sh
+```
+
+中继参数在写任何文件前即严格校验：RELAY_HOST 仅接受 DNS 主机名或 IPv4，另有 localhost 与 ::1；默认端口 443，RELAY_PORT 须为 1..65535 的十进制数；非法取值直接报错退出。
+
+非回环地址自动启用 TLS 且禁止显式关闭（回环 127.0.0.1、localhost、::1 默认明文）；构建输出会打印实际采用的中继地址与 TLS 状态。
+
+云端用法：⌘D 管理窗口连接构建时指定的同一中继，输入部署方在 Cloudflare 环境变量中设置的 ADMIN_KEY 后即可查看与轮换设备（密钥运行时提供，不编入程序）；⌘P 代理窗口粘贴 ⌘D 生成的设备密钥，本机 SOCKS5/HTTP 流量经该中继转发。
+
 ## 中继设备管理
 
 用 `GOPROXY=off make local-admin` 启动独立的临时管理演示。常规应用内的 ⌘D 则连接构建时指定的中继，需输入管理员密钥。两者都支持按名称或设备 ID 搜索、改名、轮换与删除。轮换和删除会先弹出确认窗口。详见[管理模式](../docs/admin-management.md)。
