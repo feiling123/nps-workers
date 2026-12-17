@@ -162,3 +162,59 @@ func (c *fakeNetConn) RemoteAddr() net.Addr             { return nil }
 func (c *fakeNetConn) SetDeadline(time.Time) error      { return nil }
 func (c *fakeNetConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *fakeNetConn) SetWriteDeadline(time.Time) error { return nil }
+
+// TestResolveAddress 客户端 URL 契约：scheme 等价（https≡wss、http≡ws）、
+// 默认端口、路径提取与尾斜杠归一、裸 host:port 原样、缺主机报错。
+func TestResolveAddress(t *testing.T) {
+	cases := []struct {
+		name    string
+		address string
+		host    string
+		path    string
+		secure  bool
+	}{
+		{"wss 带路径", "wss://h/api/", "h:443", "/api", true},
+		{"wss 无路径", "wss://h", "h:443", "", true},
+		{"https 等价 wss", "https://h/api", "h:443", "/api", true},
+		{"ws 带端口与路径", "ws://h:8080/x", "h:8080", "/x", false},
+		{"http 等价 ws", "http://h", "h:80", "", false},
+		{"尾斜杠归一", "wss://h/api//", "h:443", "/api", true},
+		{"根路径视为空", "wss://h/", "h:443", "", true},
+		{"裸 host:port 原样", "127.0.0.1:9000", "127.0.0.1:9000", "", false},
+		{"裸 IPv6 带端口", "[::1]:9000", "[::1]:9000", "", false},
+		{"wss IPv6 无端口", "wss://[::1]/api/", "[::1]:443", "/api", true},
+	}
+	for _, c := range cases {
+		host, path, secure, err := resolveAddress(c.address)
+		if err != nil || host != c.host || path != c.path || secure != c.secure {
+			t.Fatalf("%s: resolveAddress(%q) = %q %q %v (%v)，要求 %q %q %v",
+				c.name, c.address, host, path, secure, err, c.host, c.path, c.secure)
+		}
+	}
+	for _, address := range []string{"wss://", "https://", "ws://", "https:///api"} {
+		if _, _, _, err := resolveAddress(address); err == nil {
+			t.Fatalf("%q 应报缺主机错误", address)
+		}
+	}
+}
+
+// TestRelayRequestPath 升级路径合成：调用方路径开头的默认 /relay 前缀
+// 被剥离，base 取 URL 路径或默认 /relay。
+func TestRelayRequestPath(t *testing.T) {
+	cases := []struct {
+		url, path, want string
+	}{
+		{"", "", "/relay"},
+		{"", "/relay", "/relay"},
+		{"", "/relay/abc/npc", "/relay/abc/npc"},
+		{"/api", "", "/api"},
+		{"/api", "/relay", "/api"},
+		{"/api", "/relay/abc/npc", "/api/abc/npc"},
+		{"/relay", "/relay/abc/npc", "/relay/abc/npc"},
+	}
+	for _, c := range cases {
+		if got := relayRequestPath(c.url, c.path); got != c.want {
+			t.Fatalf("relayRequestPath(%q, %q) = %q，要求 %q", c.url, c.path, got, c.want)
+		}
+	}
+}

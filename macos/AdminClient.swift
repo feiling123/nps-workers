@@ -10,10 +10,32 @@ final class AdminClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         let record_id: String
     }
     let endpoint: URL
+    /// 请求前缀：旧端点入口固定追加 "admin/"（端点自带路径时接在其后）；
+    /// 四元组入口的路径已并入 endpoint，前缀为空。
+    private let route: String
     private let session: URLSession
 
-    init(endpoint: URL, configuration: URLSessionConfiguration = .ephemeral) {
+    /// 兼容旧入口：管理族固定 /admin（端点携带路径时追加在其后）。
+    convenience init(endpoint: URL, configuration: URLSessionConfiguration = .ephemeral) {
+        self.init(endpoint: endpoint, route: "admin/", configuration: configuration)
+    }
+
+    /// 四元组构造：endpoint = <scheme>://<host>:<port><path>；path 即管理族前缀
+    /// （默认 /admin，尾斜杠容忍并去除，::1 自动加方括号）。
+    convenience init(scheme: String, host: String, port: UInt16, path: String = "/admin",
+                     configuration: URLSessionConfiguration = .ephemeral) {
+        var normalized = path
+        if !normalized.hasPrefix("/") { normalized = "/" + normalized }
+        while normalized.count > 1 && normalized.hasSuffix("/") { normalized = String(normalized.dropLast()) }
+        let authority = host == "::1" ? "[::1]" : host
+        let url = URL(string: "\(scheme)://\(authority):\(port)\(normalized)")
+            ?? URL(string: "\(scheme)://\(authority):\(port)")!
+        self.init(endpoint: url, route: "", configuration: configuration)
+    }
+
+    private init(endpoint: URL, route: String, configuration: URLSessionConfiguration) {
         self.endpoint = endpoint
+        self.route = route
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         configuration.urlCredentialStorage = nil
@@ -25,10 +47,20 @@ final class AdminClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     deinit { session.invalidateAndCancel() }
 
+    /// 复制当前客户端（端点与路由前缀不变），供测试模拟另一管理端并发编辑。
+    func duplicated() -> AdminClient {
+        AdminClient(endpoint: endpoint, route: route, configuration: .ephemeral)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    /// 构造族内请求 URL（<endpoint><route><resource><path>），供发送与测试共用。
+    func requestURL(resource: String, path: String) -> URL {
+        endpoint.appendingPathComponent(route + resource + path)
     }
 
     private func send(_ method: String, _ path: String, token: String, name: String? = nil,
@@ -40,7 +72,7 @@ final class AdminClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         guard (32...128).contains(token.utf8.count), token.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw Failure.unauthorized
         }
-        var request = URLRequest(url: endpoint.appendingPathComponent("admin/" + resource + path))
+        var request = URLRequest(url: requestURL(resource: resource, path: path))
         request.httpMethod = method
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         if let revision { request.setValue("\"\(revision)\"", forHTTPHeaderField: "If-Match") }

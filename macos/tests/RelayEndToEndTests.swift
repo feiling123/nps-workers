@@ -6,10 +6,43 @@ import Darwin
 /// （本地 Miniflare 或真实 Cloudflare）→ npc relaydemo(Go) → 回环 echo
 /// 假后端，再原路返回。编译需要本文件、ProxyLoopback/ProxySession/
 /// ProxyHandshake/RelayClient/RelaySocket。
-/// 参数：<host> <port> <tls:0|1> <echoPort> <keyHex> <deviceID>。仅本机回环
-/// 与显式指定的中继域名，不访问其他网络。
+/// 参数：<host> <port> <tls:0|1> <echoPort> <keyHex> <deviceID> [relayPath]。
+/// relayPath 为中继路径前缀（第七参，缺省 /relay，兼容旧六参调用），
+/// 须与服务端 RELAY_PATH 一致。仅本机回环与显式指定的中继域名，
+/// 不访问其他网络。启动时先用本地明文桩离线断言 WS 升级请求路径
+/// （自定义 path、尾斜杠归一、默认 /relay）。
 @main
 struct RelayEndToEndTests {
+    /// R12F：断言 WS 升级请求行（本地明文桩，仅回环，不触网络）。
+    private static func checkUpgradePaths() {
+        let device = String(repeating: "b", count: 32)
+        let key = Data(repeating: 0x5a, count: 32)
+        assertUpgradePath(path: "/relaypath", expected: "/relaypath", device: device, key: key)
+        assertUpgradePath(path: "/relaypath/", expected: "/relaypath", device: device, key: key)
+        assertUpgradePath(path: nil, expected: "/relay", device: device, key: key)
+        print("PASS: relay upgrade request path (custom, trailing slash, default)")
+    }
+
+    private static func assertUpgradePath(path: String?, expected: String, device: String, key: Data) {
+        do {
+            let probe = try RelayPathProbe()
+            if let path {
+                _ = try? RelayClient(host: "127.0.0.1", port: probe.port, tls: false,
+                                     deviceID: device, key: key, path: path)
+            } else {
+                _ = try? RelayClient(host: "127.0.0.1", port: probe.port, tls: false,
+                                     deviceID: device, key: key)
+            }
+            guard let line = probe.finish(), line == "GET \(expected)/\(device)/mac HTTP/1.1" else {
+                print("FAIL: relay upgrade path should be \(expected)/\(device)/mac")
+                exit(1)
+            }
+        } catch {
+            print("FAIL: relay path probe could not start")
+            exit(1)
+        }
+    }
+
     /// 指定端口的回环 echo 服务器（假后端）。
     final class EchoServer {
         private var listenFD: Int32
@@ -48,18 +81,21 @@ struct RelayEndToEndTests {
     }
 
     static func main() {
+        checkUpgradePaths()
         let arguments = CommandLine.arguments
-        guard arguments.count == 7,
+        guard arguments.count == 7 || arguments.count == 8,
               let port = UInt16(arguments[2]),
               let tlsFlag = Int(arguments[3]), tlsFlag == 0 || tlsFlag == 1,
               let echoPort = UInt16(arguments[4]) else {
-            print("用法：relay-e2e <host> <port> <tls:0|1> <echoPort> <keyHex> <deviceID>")
+            print("用法：relay-e2e <host> <port> <tls:0|1> <echoPort> <keyHex> <deviceID> [relayPath]")
             exit(2)
         }
         let host = arguments[1]
         let tls = tlsFlag == 1
         let keyHex = arguments[5]
         let deviceID = arguments[6]
+        var relayPath = "/relay"
+        if arguments.count == 8, !arguments[7].isEmpty { relayPath = arguments[7] }
         var key = Data()
         guard keyHex.count == 64 else { print("FAIL: 密钥应为 64 位十六进制"); exit(1) }
         var index = keyHex.startIndex
@@ -79,7 +115,7 @@ struct RelayEndToEndTests {
         do {
             let echo = try EchoServer(port: echoPort)
             let relay = try RelayClient(host: host, port: port, tls: tls,
-                                         deviceID: deviceID, key: key)
+                                         deviceID: deviceID, key: key, path: relayPath)
             check("中继握手通过", relay.device == deviceID)
             let proxy = try LoopbackProxy(backend: { _ in relay.openStream() })
 
@@ -120,5 +156,70 @@ struct RelayEndToEndTests {
 
         if failed > 0 { exit(1) }
         print("PASS: relay end to end through miniflare and npc (\(passed) checks)")
+    }
+}
+
+/// R12F 本地明文中继桩（仅 127.0.0.1）：接受一次连接、读取首个 HTTP 请求
+/// 行后关闭，不实现任何应答；用于断言 WS 升级请求路径，不触真实网络。
+final class RelayPathProbe {
+    private let listenFD: Int32
+    private let lock = NSLock()
+    private var captured: String?
+    private let finished = DispatchSemaphore(value: 0)
+    let port: UInt16
+
+    init() throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
+        listenFD = fd
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 1) == 0 else {
+            Darwin.close(fd)
+            throw CocoaError(.fileReadUnknown)
+        }
+        var local = sockaddr_in()
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &local) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) }
+        }
+        port = UInt16(bigEndian: local.sin_port)
+        DispatchQueue.global().async { [weak self] in
+            guard let self else { return }
+            defer { self.finished.signal() }
+            let client = accept(self.listenFD, nil, nil)
+            guard client >= 0 else { return }
+            defer { Darwin.close(client) }
+            var head = Data()
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            while head.range(of: Data("\r\n\r\n".utf8)) == nil {
+                let count = recv(client, &chunk, chunk.count, 0)
+                guard count > 0 else { return }
+                head.append(contentsOf: chunk[0..<count])
+            }
+            let text = String(decoding: head, as: UTF8.self)
+            let line = text.components(separatedBy: "\r\n").first ?? ""
+            self.lock.lock()
+            self.captured = line
+            self.lock.unlock()
+        }
+    }
+
+    /// 等待捕获完成并返回首个请求行；返回前关闭监听。
+    func finish() -> String? {
+        _ = finished.wait(timeout: .now() + 5)
+        Darwin.close(listenFD)
+        lock.lock()
+        defer { lock.unlock() }
+        return captured
     }
 }

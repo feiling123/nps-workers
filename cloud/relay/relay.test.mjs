@@ -402,9 +402,9 @@ test('heartbeats keep the room alive and inactivity tears it down', async () => 
   } finally { await mf.dispose(); }
 });
 
-function management(mf, token) {
+function management(mf, token, base = '/admin/devices') {
   return async (method, suffix = '', data, revision) => {
-    const res = await mf.dispatchFetch(ORIGIN + '/admin/devices' + suffix, {
+    const res = await mf.dispatchFetch(ORIGIN + base + suffix, {
       method, headers:{Authorization:'Bearer ' + token, 'content-type':'application/json',
         ...(revision === undefined ? {} : {'If-Match':JSON.stringify(String(revision))})},
       body:data === undefined ? undefined : JSON.stringify(data)
@@ -529,8 +529,8 @@ test('concurrent enrollment respects the limit and removal releases one slot', a
   } finally { await mf.dispose(); }
 });
 
-async function history(mf, token) {
-  const res = await mf.dispatchFetch(ORIGIN + '/admin/audit', {headers:{Authorization:'Bearer ' + token}});
+async function history(mf, token, base = '/admin/audit') {
+  const res = await mf.dispatchFetch(ORIGIN + base, {headers:{Authorization:'Bearer ' + token}});
   assert.equal(res.status,200);
   assert.equal(res.headers.get('cache-control'),'no-store');
   return (await res.json()).events;
@@ -706,5 +706,160 @@ test('reserved route prefixes reject case variants while /admin stays exact', as
       assert.equal(await res.text(), 'not found');
     }
     assert.equal((await management(mf, token)('GET')).status, 200);
+  } finally { await mf.dispose(); }
+});
+
+test('default route families stay at /admin and /relay', async () => {
+  const token = 'default-families-'.repeat(2);
+  const mf = makeRelay({ADMIN_KEY:token});
+  try {
+    assert.equal((await management(mf, token)('GET')).status, 200);
+    assert.deepEqual(await history(mf, token), []);
+    // Managed mode: legacy fingerprint registration is closed with 403, so a
+    // device joins through the management API and connects at the default
+    // relay prefix.
+    const material = await syntheticDevice();
+    const legacy = await mf.dispatchFetch(`${ORIGIN}/register/${material.device_id}`,
+      {method: 'POST', body: JSON.stringify({fingerprint: material.fingerprint})});
+    assert.equal(legacy.status, 403);
+    const {body} = await management(mf, token)('POST', '', {name:'default relay device'});
+    await answerChallenge(await connect(mf, body.device_id, 'npc'), await credential(body));
+  } finally { await mf.dispose(); }
+});
+
+test('a custom ADMIN_PATH serves the management family end to end', async () => {
+  const token = 'custom-admin-path-'.repeat(2);
+  const mf = makeRelay({ADMIN_KEY:token, ADMIN_PATH:'/owner-console'});
+  try {
+    const api = management(mf, token, '/owner-console/devices');
+    assert.equal((await api('GET')).status, 200);
+    assert.deepEqual(await history(mf, token, '/owner-console/audit'), []);
+    const {status, body} = await api('POST', '', {name:'console device'});
+    assert.equal(status, 201);
+    assert.equal(body.name, 'console device');
+    assert.equal((await api('PATCH', '/' + body.device_id, {name:'renamed'}, 1)).status, 204);
+    assert.deepEqual((await history(mf, token, '/owner-console/audit')).map(e => [e.action, e.result]),
+      [['rename', 'success'], ['create', 'success']]);
+    // The managed device still connects through the default relay prefix.
+    await answerChallenge(await connect(mf, body.device_id, 'npc'), await credential(body));
+  } finally { await mf.dispose(); }
+});
+
+test('the legacy /admin family answers 404 once ADMIN_PATH is set', async () => {
+  const token = 'legacy-admin-404-'.repeat(2);
+  const mf = makeRelay({ADMIN_KEY:token, ADMIN_PATH:'/owner-console'});
+  try {
+    for (const path of ['/admin/devices', '/admin/audit']) {
+      const res = await mf.dispatchFetch(ORIGIN + path, {headers:{Authorization:'Bearer ' + token}});
+      assert.equal(res.status, 404, path);
+      assert.equal(await res.text(), 'not found');
+    }
+    assert.equal((await management(mf, token, '/owner-console/devices')('GET')).status, 200);
+  } finally { await mf.dispose(); }
+});
+
+test('a custom RELAY_PATH carries both websocket sides', async () => {
+  const openAt = async (mf, path) => {
+    const response = await mf.dispatchFetch(ORIGIN + path, {headers:{Upgrade:'websocket'}});
+    assert.equal(response.status, 101);
+    const ws = response.webSocket;
+    ws.accept();
+    channelFor(ws);
+    return ws;
+  };
+  const legacy = makeRelay({RELAY_PATH:'/tunnel'});
+  try {
+    const material = await syntheticDevice();
+    await register(legacy, material);
+    const npc = await openAt(legacy, `/tunnel/${material.device_id}/npc`);
+    const mac = await openAt(legacy, `/tunnel/${material.device_id}/mac`);
+    await answerChallenge(npc, material.fingerprint);
+    await answerChallenge(mac, material.fingerprint);
+    mac.send(encodeFrame(8, FLAGS.OPEN));
+    assert.equal((await nextFrame(npc)).flags, FLAGS.OPEN);
+    npc.send(encodeFrame(8, FLAGS.DATA, new Uint8Array([42])));
+    assert.deepEqual((await nextFrame(mac)).payload, new Uint8Array([42]));
+    // A plain GET without an upgrade header keeps the strict 404.
+    assert.equal((await legacy.dispatchFetch(ORIGIN + `/tunnel/${material.device_id}/npc`)).status, 404);
+  } finally { await legacy.dispose(); }
+  const token = 'managed-tunnel-'.repeat(3);
+  const managed = makeRelay({ADMIN_KEY:token, RELAY_PATH:'/tunnel'});
+  try {
+    const {body} = await management(managed, token)('POST', '', {name:'tunnel device'});
+    await answerChallenge(await openAt(managed, `/tunnel/${body.device_id}/npc`), await credential(body));
+  } finally { await managed.dispose(); }
+});
+
+test('the legacy /relay family answers 404 once RELAY_PATH is set', async () => {
+  const mf = makeRelay({RELAY_PATH:'/tunnel'});
+  try {
+    const hex = 'd'.repeat(32);
+    const upgraded = await mf.dispatchFetch(ORIGIN + `/relay/${hex}/npc`, {headers:{Upgrade:'websocket'}});
+    assert.equal(upgraded.status, 404);
+    assert.equal(await upgraded.text(), 'not found');
+    assert.equal((await mf.dispatchFetch(ORIGIN + `/relay/${hex}`)).status, 404);
+    assert.equal((await mf.dispatchFetch(ORIGIN + '/tunnel/leftover')).status, 404);
+  } finally { await mf.dispose(); }
+});
+
+test('a malformed prefix fails its family closed with 503', async () => {
+  const token = 'format-invalid-prefix-'.repeat(2);
+  const closed = makeRelay({ADMIN_KEY:token, ADMIN_PATH:'/console/'});
+  try {
+    for (const path of ['/admin/devices', '/admin/audit', '/console/devices']) {
+      const res = await closed.dispatchFetch(ORIGIN + path, {headers:{Authorization:'Bearer ' + token}});
+      assert.equal(res.status, 503, path);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await res.json(), {error:'unavailable'});
+    }
+  } finally { await closed.dispose(); }
+  const relay = makeRelay({RELAY_PATH:'/tunnel/'});
+  try {
+    const hex = 'e'.repeat(32);
+    for (const path of [`/relay/${hex}/npc`, `/tunnel/${hex}/npc`]) {
+      const res = await relay.dispatchFetch(ORIGIN + path, {headers:{Upgrade:'websocket'}});
+      assert.equal(res.status, 503, path);
+      assert.deepEqual(await res.json(), {error:'unavailable'});
+    }
+  } finally { await relay.dispose(); }
+});
+
+test('conflicting prefixes fail their families closed', async () => {
+  const token = 'conflicting-'.repeat(3);
+  const same = makeRelay({ADMIN_KEY:token, ADMIN_PATH:'/gate', RELAY_PATH:'/gate'});
+  try {
+    const hex = 'f'.repeat(32);
+    for (const [path, headers] of [
+      ['/gate/devices', {Authorization:'Bearer ' + token}],
+      ['/admin/devices', {Authorization:'Bearer ' + token}],
+      [`/gate/${hex}/npc`, {Upgrade:'websocket'}],
+      [`/relay/${hex}/npc`, {Upgrade:'websocket'}],
+    ]) {
+      const res = await same.dispatchFetch(ORIGIN + path, {method:'GET', headers});
+      assert.equal(res.status, 503, path);
+      assert.deepEqual(await res.json(), {error:'unavailable'});
+    }
+  } finally { await same.dispose(); }
+  // A custom path colliding with the other family's default closes only its own family.
+  const clash = makeRelay({ADMIN_PATH:'/relay'});
+  try {
+    assert.equal((await clash.dispatchFetch(ORIGIN + '/admin/devices')).status, 503);
+    const material = await syntheticDevice();
+    await register(clash, material);
+    await answerChallenge(await connect(clash, material.device_id, 'npc'), material.fingerprint);
+  } finally { await clash.dispose(); }
+});
+
+test('prefix boundaries do not absorb neighboring paths', async () => {
+  const token = 'prefix-boundary-'.repeat(2);
+  const mf = makeRelay({ADMIN_KEY:token, ADMIN_PATH:'/adminpath', RELAY_PATH:'/link'});
+  try {
+    assert.equal((await management(mf, token, '/adminpath/devices')('GET')).status, 200);
+    for (const path of ['/adminpathx/devices', '/ADMINPATH/devices', `/linkx/${'a'.repeat(32)}/npc`]) {
+      const res = await mf.dispatchFetch(ORIGIN + path);
+      assert.equal(res.status, 200, path);
+      assert.match(res.headers.get('content-type') || '', /text\/html/);
+    }
+    assert.equal((await mf.dispatchFetch(ORIGIN + '/adminpath/' + 'b'.repeat(32))).status, 404);
   } finally { await mf.dispose(); }
 });

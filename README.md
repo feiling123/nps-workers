@@ -41,6 +41,7 @@ macOS 按 ⌘O 可打开设备状态报告窗口，导入 [本地 Worker 的只�
 1. 注册设备指纹（密钥的 SHA256 全 64 位十六进制）：
    `curl -X POST -H 'content-type: application/json' -d '{"fingerprint":"<指纹>"}' https://<中继域名>/register/<device_id>`
 2. 设备端运行 npc：`npc-relay-demo -ws "wss://<中继域名>" -key <密钥> -target 127.0.0.1:<服务端口>`
+   `-ws` 也接受完整 URL 形态：`https://` 等价 `wss://`、`ws://`/`http://` 仅回环，可带路径（如 `wss://<中继域名>/api/`，尾斜杠可选），路径须与服务端 `RELAY_PATH` 一致（默认 `/relay`）。
 3. macOS 端：`RELAY_HOST=<中继域名> sh macos/build.sh`，打开“本机资料 → 网络代理…”（⌘P），粘贴设备密钥、注册指纹、启动代理。
 
 云端验收：`sh scripts/cloud-e2e.sh <中继域名>`（构建测试件 → 注册 → npc → SOCKS5/HTTP 全链路含 150KB 跨帧；日志在 build/cloud-e2e/）。

@@ -18,7 +18,16 @@ RELAY_HOST=<workers.dev 域名> sh macos/build.sh
 
 中继参数在写任何文件前即严格校验：RELAY_HOST 仅接受 DNS 主机名或 IPv4，另有 localhost 与 ::1；默认端口 443，RELAY_PORT 须为 1..65535 的十进制数；非法取值直接报错退出。
 
-非回环地址自动启用 TLS 且禁止显式关闭（回环 127.0.0.1、localhost、::1 默认明文）；构建输出会打印实际采用的中继地址与 TLS 状态。
+非回环地址自动启用 TLS 且禁止显式关闭（回环 127.0.0.1、localhost、::1 默认明文）；构建输出会打印实际采用的管理与中继端点及 TLS 状态。
+
+构建时也可独立注入完整 URL 覆盖某一族地址（未设置者仍由 RELAY_HOST 派生默认路径 /admin、/relay）：
+
+```sh
+RELAY_ADMIN_URL=https://www.test.com/adminpath/ sh macos/build.sh   # ⌘D 管理窗口
+RELAY_WS_URL=wss://www.test.com/api/ sh macos/build.sh              # ⌘P 代理与中继连接
+```
+
+URL 形态为 `<scheme>://<host>[:port][/path/]`（`http://`、`ws://` 仅限回环），路径须为 1..4 段 `[A-Za-z0-9_-]`、总长 ≤64，尾斜杠自动去除。路径自定义只是防扫描的混淆层，鉴权仍由 ADMIN_KEY 与设备密钥的 HMAC 挑战应答承担。
 
 云端用法：⌘D 管理窗口连接构建时指定的同一中继，输入部署方在 Cloudflare 环境变量中设置的 ADMIN_KEY 后即可查看与轮换设备（密钥运行时提供，不编入程序）；⌘P 代理窗口粘贴 ⌘D 生成的设备密钥，本机 SOCKS5/HTTP 流量经该中继转发。
 

@@ -71,10 +71,11 @@ enum RelayFrame {
     }
 }
 
-/// relay-v1 mac 侧客户端：连接本机 Miniflare 中继（仅 127.0.0.1，明文 ws），
-/// 完成 RFC6455 升级与 JSON 挑战应答（HMAC-SHA256 以 SHA256(设备密钥)
-/// 全 32 字节为钥，即注册指纹），随后按帧收发并维护虚拟流。
-/// 心跳 5 秒；不联网（回环外不可达）、不持久化。
+/// relay-v1 mac 侧客户端：连接中继（本地 Miniflare 明文 ws 或真实 Cloudflare
+/// wss），完成 RFC6455 升级与 JSON 挑战应答（HMAC-SHA256 以 SHA256(设备密钥)
+/// 全 32 字节为钥，即注册指纹），随后按帧收发并维护虚拟流。WS 请求路径为
+/// <path>/<device_id>/mac：path 默认 /relay，由 build.sh 经 RELAY_WS_URL 编译期注入。
+/// 心跳 5 秒；不持久化。
 final class RelayClient {
     private static let debugEnabled = ProcessInfo.processInfo.environment["RELAY_DEBUG"] == "1"
     private static func debug(_ message: String) {
@@ -82,6 +83,7 @@ final class RelayClient {
     }
     private let socket: RelaySocket
     private let host: String
+    private let relayPath: String
     private let deviceID: String
     private let fingerprint: Data
     private let writerQueue = DispatchQueue(label: "nps.relay.writer")
@@ -96,19 +98,24 @@ final class RelayClient {
 
     /// 连接中继并完成升级与握手；失败即抛错并关闭连接。
     /// host 为 "127.0.0.1" 时走明文（本地 Miniflare）；真实 Cloudflare
-    /// 用域名并置 tls = true（wss）。
-    init(host: String, port: UInt16, tls: Bool, deviceID: String, key: Data) throws {
+    /// 用域名并置 tls = true（wss）。path 为中继族前缀（默认 /relay，
+    /// 尾斜杠容忍并去除），WS 请求路径为 <path>/<device_id>/mac。
+    init(host: String, port: UInt16, tls: Bool, deviceID: String, key: Data, path: String = "/relay") throws {
         guard key.count == 32,
               deviceID.utf8.count == 32,
               deviceID.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
             throw RelayClientError.badMaterial
         }
+        var normalizedPath = path
+        if !normalizedPath.hasPrefix("/") { normalizedPath = "/" + normalizedPath }
+        while normalizedPath.count > 1 && normalizedPath.hasSuffix("/") { normalizedPath = String(normalizedPath.dropLast()) }
+        self.relayPath = normalizedPath
         self.deviceID = deviceID
         self.host = host
         self.fingerprint = Data(SHA256.hash(data: key))
         socket = try RelaySocket(host: host, port: port, tls: tls)
         do {
-            let leftover = try performUpgrade(path: "/relay/\(deviceID)/mac")
+            let leftover = try performUpgrade(path: "\(relayPath)/\(deviceID)/mac")
             DispatchQueue.global().async { self.wsReadLoop(pending: leftover) }
             guard authSemaphore.wait(timeout: .now() + 5) == .success else {
                 close()

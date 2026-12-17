@@ -67,11 +67,14 @@ type Client struct {
 	heartbeatStopped chan struct{}
 }
 
-// Dial 连接中继并完成升级握手与 HMAC 挑战应答。address 支持
-// "host:port"、"ws://host:port"（明文，无端口默认 80）与
-// "wss://host:port"（TLS 1.2+ 严格校验，ServerName 取主机名，
-// 无端口默认 443）；path 为空时默认 /relay。key 为设备密钥，
-// device_id 取其 SHA256 前 32 位小写十六进制。
+// Dial 连接中继并完成升级握手与 HMAC 挑战应答。address 按客户端 URL
+// 契约解析："wss://host[:port][/path/]" 与 "https://…"（≡wss，TLS 1.2+
+// 严格校验，ServerName 取主机名，无端口默认 443）、"ws://host[:port]
+// [/path/]" 与 "http://…"（≡ws，明文，无端口默认 80，仅回环联调）、
+// 裸 "host:port"（明文原样，无路径）。path 为设备路径（如
+// "/relay/<device_id>/<side>"），为空时默认 /relay；地址携带 URL 路径
+// 时该路径取代默认前缀，最终升级路径为 URL 路径 + "/<device_id>/<side>"。
+// key 为设备密钥，device_id 取其 SHA256 前 32 位小写十六进制。
 func Dial(ctx context.Context, address, path string, key []byte, cfg Config) (*Client, error) {
 	return DialWithTLS(ctx, address, path, key, cfg, nil)
 }
@@ -79,9 +82,6 @@ func Dial(ctx context.Context, address, path string, key []byte, cfg Config) (*C
 // DialWithTLS 与 Dial 相同，但可注入 *tls.Config（测试用 RootCAs 指向
 // 自签 CA 等）；nil 使用严格默认配置。生产入口为 Dial，不注入配置。
 func DialWithTLS(ctx context.Context, address, path string, key []byte, cfg Config, tlsConf *tls.Config) (*Client, error) {
-	if path == "" {
-		path = "/relay"
-	}
 	if cfg.Heartbeat <= 0 || cfg.IdleTimeout <= 0 {
 		return nil, errors.New("Heartbeat 与 IdleTimeout 必须为正")
 	}

@@ -6,6 +6,8 @@
 #                                                     # 默认页面反代到指定域名
 #   PAGE_HTML_FILE=path/index.html sh scripts/relay-deploy.sh
 #                                                     # 默认页面改为指定 HTML 内容
+#   ADMIN_PATH=/a1b2c3d4 RELAY_PATH=/e5f6a7b8 sh scripts/relay-deploy.sh
+#                                                     # 自定义管理/中继前缀（空=默认 /admin、/relay）
 # 说明：PAGE_HTML_FILE 会把 wrangler.jsonc 重写为纯 JSON（丢注释）。
 # 部署完成后打印注册与两端接入说明。日志：build/pi/R11/deploy.log。
 set -eu
@@ -20,9 +22,10 @@ WRANGLER=cloud/deploy/node_modules/.bin/wrangler
 [ -x "$WRANGLER" ] || { echo '缺少 wrangler（cloud/deploy/node_modules）' >&2; exit 1; }
 [ -f cloud/relay/wrangler.jsonc ] || { echo '缺少 cloud/relay/wrangler.jsonc' >&2; exit 1; }
 
-# 按需写入页面配置（PAGE_HTML / PAGE_TARGET）。
-if [ -n "${PAGE_TARGET:-}" ] || [ -n "${PAGE_HTML_FILE:-}" ]; then
+# 按需写入页面与前缀配置（PAGE_HTML / PAGE_TARGET / ADMIN_PATH / RELAY_PATH）。
+if [ -n "${PAGE_TARGET:-}" ] || [ -n "${PAGE_HTML_FILE:-}" ] || [ -n "${ADMIN_PATH:-}" ] || [ -n "${RELAY_PATH:-}" ]; then
   PAGE_TARGET="${PAGE_TARGET:-}" PAGE_HTML_FILE="${PAGE_HTML_FILE:-}" \
+  ADMIN_PATH="${ADMIN_PATH:-}" RELAY_PATH="${RELAY_PATH:-}" \
   node - "$ROOT/cloud/relay/wrangler.jsonc" <<'NODE'
 const fs = require('node:fs');
 const path = process.argv[2];
@@ -38,9 +41,11 @@ if (process.env.PAGE_HTML_FILE) {
   config.vars.PAGE_HTML = fs.readFileSync(process.env.PAGE_HTML_FILE, 'utf8');
   delete config.vars.PAGE_TARGET;
 }
+if (process.env.ADMIN_PATH) config.vars.ADMIN_PATH = process.env.ADMIN_PATH;
+if (process.env.RELAY_PATH) config.vars.RELAY_PATH = process.env.RELAY_PATH;
 fs.writeFileSync(path, JSON.stringify(config, null, 2) + '\n');
 NODE
-  echo '已写入页面配置（PAGE_HTML / PAGE_TARGET）。'
+  echo '已写入页面与前缀配置（PAGE_HTML / PAGE_TARGET / ADMIN_PATH / RELAY_PATH）。'
 fi
 
 # 登录检查：未登录则引导浏览器登录。
@@ -70,6 +75,8 @@ cat <<INSTRUCTIONS
 
 部署完成：$URL
 默认页面：$([ -n "${PAGE_HTML_FILE:-}" ] && echo '指定 HTML 内容' || { [ -n "${PAGE_TARGET:-}" ] && echo "反代 $PAGE_TARGET" || echo '内置落地页'; })
+管理前缀：${ADMIN_PATH:-/admin}（设备列表 ${URL}${ADMIN_PATH:-/admin}/devices）
+中继前缀：${RELAY_PATH:-/relay}（设备端接入 wss://${HOST}${RELAY_PATH:-/relay}）
 
 启用一台设备（本机验证示例，密钥仅本次生成）：
   设备密钥：$KEY
@@ -77,8 +84,9 @@ cat <<INSTRUCTIONS
      curl -X POST -H 'content-type: application/json' \
        -d '{"fingerprint":"$FINGERPRINT"}' "$URL/register/$DEVICE"
   2) 在设备上运行 npc（示例，目标为本机回环时仅用于验证）：
-     ./npc-relay-demo -ws "wss://$HOST" -key "$KEY" -target "127.0.0.1:<服务端口>"
-  3) macOS 应用编译并启动代理：
+     ./npc-relay-demo -ws "wss://${HOST}${RELAY_PATH:-/relay}" -key "$KEY" -target "127.0.0.1:<服务端口>"
+  3) macOS 应用编译并启动代理（自定义前缀时改用 URL 注入）：
      RELAY_HOST="$HOST" sh macos/build.sh
+     RELAY_ADMIN_URL="${URL}${ADMIN_PATH:-/admin}/" RELAY_WS_URL="wss://${HOST}${RELAY_PATH:-/relay}/" sh macos/build.sh
      打开“本机资料 → 网络代理…”，粘贴密钥、注册指纹、启动代理。
 INSTRUCTIONS

@@ -24,6 +24,7 @@
 sh scripts/relay-deploy.sh                                   # 默认部署（内置落地页）
 PAGE_TARGET=https://example.com sh scripts/relay-deploy.sh   # 默认页面反代到指定域名
 PAGE_HTML_FILE=path/index.html sh scripts/relay-deploy.sh    # 默认页面改为指定 HTML
+ADMIN_PATH=/a1b2c3d4 RELAY_PATH=/e5f6a7b8 sh scripts/relay-deploy.sh   # 自定义管理/中继前缀
 ```
 
 注意：`PAGE_HTML_FILE` 会把 `cloud/relay/wrangler.jsonc` 重写为纯 JSON（丢注释）；脚本部署该配置（与根配置同一 Worker 名 `nps-relay`），完成后打印旧版注册与两端接入示例。
@@ -43,6 +44,20 @@ cloud/deploy/node_modules/.bin/wrangler secret put ADMIN_KEY --config cloud/rela
 - 取值约束：32–128 个可见 ASCII（0x21–0x7E）、不含空格；格式不符时管理端点返回 503。
 - 未配置：管理接口关闭（`/admin/*` 返回 404），旧版指纹注册可用（`POST /register/:id` → 204）。
 - 已配置：旧注册返回 403，托管设备使用独立 `managed:` 房间；两种模式记录隔离，移除 Secret 即切回旧模式。接口语义见[管理说明](admin-management.md)。
+
+## 路径加固（可选）
+
+默认 `/admin` 与 `/relay` 是扫描器常扫路径，可用两个非 secret 变量换成不易猜中的前缀：
+
+```sh
+openssl rand -hex 4        # 生成 8 个 hex 字符，用作一段式前缀，如 /a1b2c3d4
+ADMIN_PATH=/a1b2c3d4 RELAY_PATH=/e5f6a7b8 sh scripts/relay-deploy.sh
+```
+
+- 取值格式与冲突规则见[管理说明](admin-management.md)的「自定义路径」一节；非法取值会让该族路由 503。
+- 也可在 Dashboard → Settings → Variables 直接设置 `ADMIN_PATH`/`RELAY_PATH`，保存后即生效。
+- 脚本透传只写入子配置；之后再用 Deploy Button 按根配置重新部署会把两个变量覆盖回空值、恢复默认路径，长期自定义应在 Dashboard 维护。
+- 路径混淆不是鉴权：管理仍需 `ADMIN_KEY`，中继仍需 HMAC 握手认证。
 
 ## 部署后验收
 

@@ -80,26 +80,7 @@ func testContext(t *testing.T) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), 5*time.Second)
 }
 
-// TestResolveAddress 地址前缀解析：wss 默认 443、ws 默认 80、裸地址原样。
-func TestResolveAddress(t *testing.T) {
-	cases := map[string]struct {
-		want   string
-		secure bool
-	}{
-		"127.0.0.1:8443":             {"127.0.0.1:8443", false},
-		"ws://127.0.0.1:8443":        {"127.0.0.1:8443", false},
-		"ws://example.com":           {"example.com:80", false},
-		"wss://example.com":          {"example.com:443", true},
-		"wss://127.0.0.1:8443":       {"127.0.0.1:8443", true},
-		"wss://edge.example.com:443": {"edge.example.com:443", true},
-	}
-	for input, want := range cases {
-		got, secure := resolveAddress(input)
-		if got != want.want || secure != want.secure {
-			t.Fatalf("resolveAddress(%q) = (%q, %v)，要求 (%q, %v)", input, got, secure, want.want, want.secure)
-		}
-	}
-}
+// （旧版 TestResolveAddress 已并入 ws_test.go 的契约版：路径提取与 scheme 等价均在那边覆盖。）
 
 // TestClientWSSFullFlow wss://：TLS 升级 + JSON 挑战应答 + 流帧收发。
 func TestClientWSSFullFlow(t *testing.T) {

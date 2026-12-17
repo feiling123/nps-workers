@@ -20,14 +20,21 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     private var window: NSWindow?
     private let client: AdminClient
     let demo: Bool
-    var address: String { client.endpoint.absoluteString }
+    /// 状态栏展示：管理 host+path（本地演示显示桩端点）。
+    var address: String {
+        demo ? client.endpoint.absoluteString : "\(RelayConfig.adminHost)\(RelayConfig.adminPath)"
+    }
 
-    init(localPort: UInt16? = nil) {
+    init(localPort: UInt16? = nil, adminPath: String = "/admin") {
         demo = localPort != nil
-        let host = RelayConfig.host == "::1" ? "[::1]" : RelayConfig.host
-        let scheme = RelayConfig.tls ? "https" : "http"
-        let base = localPort.map { "http://127.0.0.1:\($0)" } ?? "\(scheme)://\(host):\(RelayConfig.port)"
-        client = AdminClient(endpoint: URL(string: base)!)
+        if let localPort {
+            var normalized = adminPath
+            while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
+            client = AdminClient(scheme: "http", host: "127.0.0.1", port: localPort, path: normalized)
+        } else {
+            client = AdminClient(scheme: RelayConfig.adminTLS ? "https" : "http", host: RelayConfig.adminHost,
+                                 port: RelayConfig.adminPort, path: RelayConfig.adminPath)
+        }
         super.init()
     }
 
@@ -61,7 +68,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                 guard rows.count == 1, let original = rows.first,
                       original.name == "演示设备", !original.online else { exit(2) }
                 // This flow only runs against the disposable loopback demo.
-                let peer = AdminClient(endpoint: client.endpoint)
+                let peer = client.duplicated()
                 do { try await peer.update(key, device: original, name: "另一端保存") }
                 catch { exit(2) }
                 perform { [self] in

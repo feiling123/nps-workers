@@ -20,7 +20,8 @@ import (
 
 const chunkSize = 32 * 1024
 
-// 编译时注入的连接信息（-ldflags "-X main.injectedURL=... -X main.injectedKey=..."）。
+// 编译时注入的连接信息（-ldflags "-X main.injectedURL=... -X main.injectedKey=..."），
+// URL 形态与 -ws 相同（裸 host:port、ws|http、wss|https，均可带路径）。
 // 注入后无需任何参数即可运行，且不输出任何日志（静默模式），
 // 便于作为零配置客户端分发。
 var (
@@ -29,7 +30,7 @@ var (
 )
 
 func main() {
-	ws := flag.String("ws", "", "中继地址 host:port 或 wss://host（未注入时必填）")
+	ws := flag.String("ws", "", "中继地址：host:port / ws|http://host[:port][/path/] / wss|https://host[:port][/path/]（未注入时必填）")
 	keyHex := flag.String("key", "", "设备密钥 64 位十六进制（未注入时必填）")
 	target := flag.String("target", "", "本地假后端 host:port")
 	flag.Parse()

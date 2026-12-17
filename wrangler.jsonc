@@ -8,6 +8,9 @@
 // Variables 调整）：
 //   vars.PAGE_HTML   —— 根路径返回指定 HTML 内容
 //   vars.PAGE_TARGET —— 默认页面转发到指定域名，剔除身份凭证头，详见 README
+// 路径前缀（可选，空串 = 默认 /admin 与 /relay；非法或冲突取值使该族路由 503）：
+//   vars.ADMIN_PATH  —— 管理族前缀，降低扫描命中，非鉴权
+//   vars.RELAY_PATH  —— 中继族前缀
 {
   "name": "nps-relay",
   "main": "cloud/relay/index.mjs",
@@ -24,6 +27,8 @@
   ],
   "vars": {
     "PAGE_HTML": "",
-    "PAGE_TARGET": ""
+    "PAGE_TARGET": "",
+    "ADMIN_PATH": "",
+    "RELAY_PATH": ""
   }
 }

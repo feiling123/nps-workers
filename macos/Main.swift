@@ -60,7 +60,16 @@ final class Preview: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             guard CommandLine.arguments.indices.contains(index + 1),
                   let port = UInt16(CommandLine.arguments[index + 1]), port > 1023,
                   isatty(STDIN_FILENO) == 0, let key = readLine(), key.utf8.count == 64 else { exit(2) }
-            adminWindow = AdminWindow(localPort: port)
+            // R12F：--admin-path 透传——额外的 / 开头参数或 ADMIN_PATH 环境变量
+            // 指定自定义管理前缀（与 admin-client-check.mjs 的传参约定一致）。
+            var adminPath = "/admin"
+            if let next = CommandLine.arguments.indices.contains(index + 2) ? CommandLine.arguments[index + 2] : nil,
+               next.hasPrefix("/") {
+                adminPath = next
+            } else if let env = ProcessInfo.processInfo.environment["ADMIN_PATH"], !env.isEmpty {
+                adminPath = env
+            }
+            adminWindow = AdminWindow(localPort: port, adminPath: adminPath)
             adminWindow.startDemo(key: key, testing: testing)
             return
         }

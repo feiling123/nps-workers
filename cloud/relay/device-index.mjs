@@ -22,6 +22,13 @@ export async function admin(request, env) {
   // No public first-time setup. The owner provisions the secret outside this API.
   if (!env.ADMIN_KEY) return fail(404, 'unavailable');
   if (!/^[!-~]{32,128}$/.test(env.ADMIN_KEY) || !env.INDEX) return fail(503, 'unavailable');
+  // Shape first, auth second: scanners probing shapes under a custom prefix
+  // must not learn from a 401 that they found the management family.
+  const {pathname, search} = new URL(request.url);
+  const history = pathname === '/admin/audit' && request.method === 'GET';
+  if (search || (!history && !/^\/admin\/devices(?:\/[0-9a-f]{32}(?:\/rotate)?)?$/.test(pathname))) {
+    return fail(404, 'not_found');
+  }
   const auth = request.headers.get('authorization') || '';
   const expected = 'Bearer ' + env.ADMIN_KEY;
   const bytes = new TextEncoder();
@@ -30,11 +37,6 @@ export async function admin(request, env) {
     return fail(401, 'unauthorized');
   }
   // Forward only a whitelisted method/path and JSON, never the bearer or other headers.
-  const {pathname, search} = new URL(request.url);
-  const history = pathname === '/admin/audit' && request.method === 'GET';
-  if (search || (!history && !/^\/admin\/devices(?:\/[0-9a-f]{32}(?:\/rotate)?)?$/.test(pathname))) {
-    return fail(404, 'not_found');
-  }
   const opts = {method:request.method};
   const match = request.headers.get('if-match');
   if (match !== null) {

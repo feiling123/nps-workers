@@ -1,6 +1,9 @@
 // One-command deployment manifest for the nps relay worker (relay-v1, M3).
 // Deployment stays a manual owner action; this batch only validates the
 // configuration with `wrangler deploy --dry-run`.
+// Path prefixes are optional (empty = default /admin and /relay); an invalid
+// or colliding value closes that family with 503. relay-deploy.sh writes
+// ADMIN_PATH/RELAY_PATH here through environment passthrough.
 {
   "name": "nps-relay",
   "main": "index.mjs",
@@ -17,6 +20,8 @@
   ],
   "vars": {
     "PAGE_HTML": "",
-    "PAGE_TARGET": ""
+    "PAGE_TARGET": "",
+    "ADMIN_PATH": "",
+    "RELAY_PATH": ""
   }
 }

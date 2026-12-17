@@ -27,6 +27,7 @@ type testServer struct {
 	mu       sync.Mutex
 	frames   chan Frame
 	pongs    chan []byte
+	path     string // 期望的升级请求路径（默认 /relay）
 }
 
 func startRelayServer(t *testing.T, key []byte) *testServer {
@@ -38,9 +39,25 @@ func startRelayServer(t *testing.T, key []byte) *testServer {
 	return newRelayServer(t, key, listener)
 }
 
+// startRelayServerAt 在回环启动期望指定升级路径的测试中继（自定义
+// RELAY_PATH 场景）。
+func startRelayServerAt(t *testing.T, key []byte, path string) *testServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newRelayServerAt(t, key, listener, path)
+}
+
 // newRelayServer 在给定监听器（可为 tls.NewListener 包装）上启动
-// 测试中继服务器，逻辑与明文版完全一致。
+// 测试中继服务器，逻辑与明文版完全一致（期望路径 /relay）。
 func newRelayServer(t *testing.T, key []byte, listener net.Listener) *testServer {
+	t.Helper()
+	return newRelayServerAt(t, key, listener, "/relay")
+}
+
+func newRelayServerAt(t *testing.T, key []byte, listener net.Listener, path string) *testServer {
 	t.Helper()
 	server := &testServer{
 		t:        t,
@@ -48,6 +65,7 @@ func newRelayServer(t *testing.T, key []byte, listener net.Listener) *testServer
 		listener: listener,
 		frames:   make(chan Frame, 256),
 		pongs:    make(chan []byte, 8),
+		path:     path,
 	}
 	t.Cleanup(func() {
 		listener.Close()
@@ -77,8 +95,8 @@ func (s *testServer) serve() {
 	if err != nil {
 		return
 	}
-	if request.Method != http.MethodGet || request.URL.Path != "/relay" {
-		s.t.Errorf("升级请求应为 GET /relay，得到 %s %s", request.Method, request.URL.Path)
+	if request.Method != http.MethodGet || request.URL.Path != s.path {
+		s.t.Errorf("升级请求应为 GET %s，得到 %s %s", s.path, request.Method, request.URL.Path)
 	}
 	if !strings.EqualFold(request.Header.Get("Upgrade"), "websocket") ||
 		!strings.Contains(strings.ToLower(request.Header.Get("Connection")), "upgrade") ||
@@ -503,5 +521,39 @@ func TestClientResetStream(t *testing.T) {
 	}
 	if err := client.Send(id, []byte("x")); err == nil {
 		t.Fatal("复位后的流不可写")
+	}
+}
+
+// TestClientURLPathPrefix 地址携带路径（尾斜杠归一）时升级路径为
+// URL 路径 + /<device_id>/<side>，对应服务端自定义 RELAY_PATH。
+func TestClientURLPathPrefix(t *testing.T) {
+	key := []byte("url-path-key")
+	devicePath := "/relay/" + DeviceID(key) + "/npc"
+	server := startRelayServerAt(t, key, "/api/"+DeviceID(key)+"/npc")
+	client, err := Dial(context.Background(), "ws://"+server.address()+"/api/", devicePath, key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	if client.DeviceID() != DeviceID(key) {
+		t.Fatal("DeviceID 不符")
+	}
+}
+
+// TestClientBareAddressDevicePath 裸 host:port 行为不变：升级路径仍为
+// 默认 /relay 前缀 + 设备段（与 relaydemo 的调用方式一致）。
+func TestClientBareAddressDevicePath(t *testing.T) {
+	key := []byte("bare-device-path-key")
+	devicePath := "/relay/" + DeviceID(key) + "/npc"
+	server := startRelayServerAt(t, key, devicePath)
+	client, err := Dial(context.Background(), server.address(), devicePath, key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	if client.DeviceID() != DeviceID(key) {
+		t.Fatal("DeviceID 不符")
 	}
 }

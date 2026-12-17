@@ -31,9 +31,11 @@ final class ProxyController: ObservableObject {
         return Self.deviceID(for: key)
     }
 
-    /// 中继地址描述（UI 展示用）。
+    /// 中继地址描述（UI 展示用，含注入的中继路径）。
     var relayEndpoint: String {
-        RelayConfig.tls ? "wss://\(RelayConfig.host):\(RelayConfig.port)" : "ws://\(RelayConfig.host):\(RelayConfig.port)"
+        let host = RelayConfig.wsHost == "::1" ? "[::1]" : RelayConfig.wsHost
+        let scheme = RelayConfig.wsTLS ? "wss" : "ws"
+        return "\(scheme)://\(host):\(RelayConfig.wsPort)\(RelayConfig.wsPath)"
     }
 
     var canStart: Bool {
@@ -68,15 +70,16 @@ final class ProxyController: ObservableObject {
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }
             do {
-                let relay = try RelayClient(host: RelayConfig.host, port: RelayConfig.port,
-                                            tls: RelayConfig.tls, deviceID: deviceID, key: key)
+                let relay = try RelayClient(host: RelayConfig.wsHost, port: RelayConfig.wsPort,
+                                            tls: RelayConfig.wsTLS, deviceID: deviceID, key: key,
+                                            path: RelayConfig.wsPath)
                 let proxy = try LoopbackProxy(backend: { _ in relay.openStream() })
                 DispatchQueue.main.async {
                     self.relay = relay
                     self.proxy = proxy
                     self.running = true
                     self.listenPort = proxy.port
-                    self.statusText = "运行中 · \(RelayConfig.host)"
+                    self.statusText = "运行中 · \(RelayConfig.wsHost)\(RelayConfig.wsPath)"
                     self.append("中继握手通过：设备 \(deviceID)")
                     self.append("已监听 127.0.0.1:\(proxy.port)（SOCKS5 · HTTP CONNECT）")
                 }
@@ -110,8 +113,9 @@ final class ProxyController: ObservableObject {
             return
         }
         let fingerprint = Data(SHA256.hash(data: key)).map { String(format: "%02x", $0) }.joined()
-        let scheme = RelayConfig.tls ? "https" : "http"
-        guard let url = URL(string: "\(scheme)://\(RelayConfig.host):\(RelayConfig.port)/register/\(deviceID)") else {
+        let scheme = RelayConfig.wsTLS ? "https" : "http"
+        let host = RelayConfig.wsHost == "::1" ? "[::1]" : RelayConfig.wsHost
+        guard let url = URL(string: "\(scheme)://\(host):\(RelayConfig.wsPort)/register/\(deviceID)") else {
             append("注册失败：中继地址非法。")
             return
         }
@@ -119,7 +123,7 @@ final class ProxyController: ObservableObject {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.httpBody = Data("{\"fingerprint\":\"\(fingerprint)\"}".utf8)
-        append("注册设备 \(deviceID) 到 \(RelayConfig.host) …")
+        append("注册设备 \(deviceID) 到 \(RelayConfig.wsHost) …")
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
@@ -320,7 +324,7 @@ private struct ProxyView: View {
                 HStack(spacing: 16) {
                     MetricCard(title: "监听地址", value: controller.running ? "127.0.0.1:\(controller.listenPort)" : "—")
                     MetricCard(title: "协议", value: "SOCKS5 · HTTP")
-                    MetricCard(title: "链路", value: controller.mode == .demo ? "本地演示" : RelayConfig.host)
+                    MetricCard(title: "链路", value: controller.mode == .demo ? "本地演示" : "\(RelayConfig.wsHost)\(RelayConfig.wsPath)")
                 }
                 HStack {
                     Button {

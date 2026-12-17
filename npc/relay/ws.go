@@ -44,23 +44,62 @@ type wsConn struct {
 	wmu  sync.Mutex // 串行化本端全部写（数据与控制帧）
 }
 
-// resolveAddress 解析拨号地址："wss://" 前缀走 TLS（无端口默认 443），
-// "ws://" 前缀明文（无端口默认 80），其余按明文 host:port 原样处理。
-func resolveAddress(address string) (string, bool) {
+// resolveAddress 按客户端 URL 契约解析拨号地址，返回主机端口、URL 路径
+// 与是否 TLS：
+//   - "wss://host[:port][/path/]"、"https://…"（≡wss）：TLS，无端口默认 443；
+//   - "ws://host[:port][/path/]"、"http://…"（≡ws）：明文，无端口默认 80，
+//     仅用于本机回环联调；
+//   - 裸 host:port：明文原样、无路径（与旧版行为完全一致）。
+//
+// URL 路径容忍尾斜杠并去除（根路径视为空，空表示回落默认 /relay）；
+// 携带 scheme 而主机为空视为非法。
+func resolveAddress(address string) (hostPort, urlPath string, secure bool, err error) {
 	for _, scheme := range []struct {
 		prefix string
 		port   string
 		secure bool
-	}{{"wss://", "443", true}, {"ws://", "80", false}} {
+	}{{"wss://", "443", true}, {"https://", "443", true}, {"ws://", "80", false}, {"http://", "80", false}} {
 		if strings.HasPrefix(address, scheme.prefix) {
 			rest := strings.TrimPrefix(address, scheme.prefix)
-			if _, _, err := net.SplitHostPort(rest); err != nil {
-				rest = net.JoinHostPort(rest, scheme.port)
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				urlPath = strings.TrimRight(rest[slash:], "/")
+				rest = rest[:slash]
 			}
-			return rest, scheme.secure
+			if rest == "" {
+				return "", "", false, fmt.Errorf("地址缺少主机名: %q", address)
+			}
+			if _, _, splitErr := net.SplitHostPort(rest); splitErr != nil {
+				host := rest
+				// 已带方括号的 IPv6 先去括号，JoinHostPort 会重新深加。
+				if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+					host = host[1 : len(host)-1]
+				}
+				rest = net.JoinHostPort(host, scheme.port)
+			}
+			return rest, urlPath, scheme.secure, nil
 		}
 	}
-	return address, false
+	return address, "", false, nil
+}
+
+// relayRequestPath 合成升级请求路径。base path 取地址携带的 URL 路径，
+// 未携带时为默认 "/relay"；调用方路径按默认前缀构造（如
+// "/relay/<device_id>/<side>"），其开头的 "/relay" 被剥离后拼在 base
+// 之后，最终路径即 base + "/<device_id>/<side>"（URL 带路径时为
+// URL 路径 + 设备段，与 macOS 端同一拼接规则）。
+func relayRequestPath(urlPath, path string) string {
+	base := urlPath
+	if base == "" {
+		base = "/relay"
+	}
+	suffix := strings.TrimPrefix(path, "/relay")
+	if suffix == "" {
+		return base
+	}
+	if !strings.HasPrefix(suffix, "/") {
+		suffix = "/" + suffix
+	}
+	return base + suffix
 }
 
 // tlsClient 用 crypto/tls.Client 包装并完成握手：ServerName 取主机名，
@@ -85,10 +124,14 @@ func tlsClient(ctx context.Context, conn net.Conn, hostPort string, conf *tls.Co
 	return secure, nil
 }
 
-// wsDial 建立传输连接（wss:// 前缀走 TLS，tlsConf 供测试注入 RootCAs）
-// 并完成 RFC6455 升级握手，校验 101 与 Accept。
+// wsDial 建立传输连接（wss/https 前缀走 TLS，tlsConf 供测试注入 RootCAs）
+// 并完成 RFC6455 升级握手，校验 101 与 Accept；升级路径由 URL 路径与
+// 调用方路径经 relayRequestPath 合成。
 func wsDial(ctx context.Context, address, path string, tlsConf *tls.Config) (*wsConn, error) {
-	hostPort, secure := resolveAddress(address)
+	hostPort, urlPath, secure, err := resolveAddress(address)
+	if err != nil {
+		return nil, err
+	}
 	dialer := net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", hostPort)
 	if err != nil {
@@ -107,7 +150,7 @@ func wsDial(ctx context.Context, address, path string, tlsConf *tls.Config) (*ws
 		return nil, err
 	}
 	encoded := base64.StdEncoding.EncodeToString(key)
-	request := "GET " + path + " HTTP/1.1\r\n" +
+	request := "GET " + relayRequestPath(urlPath, path) + " HTTP/1.1\r\n" +
 		"Host: " + hostPort + "\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +

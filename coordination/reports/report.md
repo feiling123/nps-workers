@@ -1,8 +1,8 @@
-批次 R12E / report
+批次 R12F / report
 状态 DONE
-改动 新增 scripts/device-selfcheck.sh、docs/github-push-checklist.md；docs/npc-build.md 追加「首次试运行」（Pi 交付）；协调者修复脚本两处全角标点变量名 bug（$ADDR（/$status））
-结果 设备端自检：参数校验+ready 观察窗口+退出码 0/1/2；发布清单 6 项（两处 Deploy Button 链接同步、RELAY_HOST 重编、ADMIN_KEY 纪律、示例占位符说明、LICENSE 决策）
-测试 修复后实测：缺参数 exit 2、不可达地址 FAIL exit 1（输出含 npc stderr 尾行）；语法 sh -n 通过
-边界 仅回环/合成数据验证；真实设备与真实中继连通自检待部署后执行
+改动 npc/relay/ws.go（resolveAddress 四返回值+URL 路径解析、IPv6 双括号修复）、ws_test.go 契约用例、scripts/cloud-e2e.sh 第二参数、RelayEndToEndTests relayPath 参数与路径探针、文档（Pi 交付；协调者修 ws_tls_test 旧用例、删重名测试、RelayPathProbe 两处指针/init 编译错）
+结果 npc 接受 wss/https/ws/http/裸 host:port 五形态，路径尾斜杠归一；URL 带路径时请求 = base+/<device>/<side>
+测试 go test -race ./npc/... 全绿；本地三进程隧道 E2E（ws://127.0.0.1:port/tunnel/ + 旧 /relay 404）通过；cloud-e2e 带路径参数构建过、DNS 失败按预期；六平台以 /api/ URL 重编全过并刷新产物表
+边界 裸 host:port 带路径未定义（按契约拒绝于拨号层）；真实设备运行未测
 阻塞 无
-日志 build/pi/report/、/tmp/dsc.log
+日志 build/pi/report/、build/pi/R12F/
