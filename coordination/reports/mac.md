@@ -1,8 +1,8 @@
-批次 R12D / mac
+批次 R12E / mac
 状态 DONE
-改动 macos/README.md 新增「连接真实中继」一节（Pi 交付）；scripts/cloud-e2e.sh 由协调者移入并修正 -wss→-ws（协调者）
-结果 云端 E2E 脚本构建段与 RelayEndToEndTests 参数核对一致；macos/README.md 覆盖 RELAY_HOST 校验、TLS 自动开启、⌘D/⌘P 云端用法
-测试 协调者代跑：sh scripts/cloud-e2e.sh relay-demo.example.invalid（0/3 构建过、1/3 DNS 失败退出码 6，符合预期）；make preview + sh macos/build.sh 默认回环与 RELAY_HOST=relay-demo.example.invalid（TLS=true 注入验证）各一次，--smoke-test 均退出码 0
-边界 未连接真实域名；⌘D/⌘P 的云端交互待真实部署后实机复核
+改动 macos/AdminWindow.swift 新增 runPresentationChecks（401/403 连接拒绝、409 limit/revoked 提示断言）与 AdminHttpStub 本地回环桩（Pi 交付）；协调者修复三处编译错误（perform 闭包缺 return nil、getsockname 需可变指针、init 闭包捕获未初始化 self）
+结果 窗口冒烟新增第二条 PASS（401/403 denial and 409 limit/revoked notices）；各 Failure 分支用户文案齐全
+测试 修复后 sh macos/build.sh 0 错误；node cloud/relay/admin-client-check.mjs --window-test 两条 PASS、退出码 0；make admin-check 31 项全过
+边界 桩仅回环合成数据；真实云端 401/409 交互待部署后复核
 阻塞 无
-日志 build/pi/mac/cloud-e2e-invalid.log
+日志 build/pi/mac/

@@ -619,3 +619,92 @@ test('a failed room acknowledgement leaves a disabled, auditable device until re
     assert.deepEqual((await api('GET')).body.devices,[]);
   } finally { await mf.dispose(); }
 });
+
+test('management answers 401 unauthorized for wrong bearer credentials', async () => {
+  const token = 'wrong-bearer-'.repeat(3);
+  const mf = makeRelay({ADMIN_KEY:token});
+  try {
+    for (const wrong of [token.slice(0, -2) + 'zz', 'short', '']) {
+      const res = await mf.dispatchFetch(ORIGIN + '/admin/devices', {headers:{Authorization:'Bearer ' + wrong}});
+      assert.equal(res.status, 401);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      assert.deepEqual(await res.json(), {error:'unauthorized'});
+    }
+    const missing = await mf.dispatchFetch(ORIGIN + '/admin/devices');
+    assert.equal(missing.status, 401);
+    assert.deepEqual(await missing.json(), {error:'unauthorized'});
+    assert.equal((await management(mf, token)('GET')).status, 200);
+  } finally { await mf.dispose(); }
+});
+
+test('managed mode refuses a well-formed legacy registration with 403', async () => {
+  const token = 'legacy-register-'.repeat(3);
+  const mf = makeRelay({ADMIN_KEY:token});
+  try {
+    const material = await syntheticDevice();
+    const res = await mf.dispatchFetch(ORIGIN + '/register/' + material.device_id,
+      {method:'POST', body: JSON.stringify({fingerprint: material.fingerprint})});
+    assert.equal(res.status, 403);
+    assert.equal(await res.text(), '');
+  } finally { await mf.dispose(); }
+});
+
+test('the 31st enrollment answers 409 limit_reached', async () => {
+  const token = 'capacity-error-'.repeat(3);
+  const mf = makeRelay({ADMIN_KEY:token});
+  try {
+    const api = management(mf, token);
+    for (let i = 0; i < 30; i++) assert.equal((await api('POST', '', {name:'cap-' + i})).status, 201);
+    const overflow = await api('POST', '', {name:'overflow'});
+    assert.equal(overflow.status, 409);
+    assert.deepEqual(overflow.body, {error:'limit_reached'});
+    assert.equal((await api('GET')).body.devices.length, 30);
+  } finally { await mf.dispose(); }
+});
+
+test('renaming a revoked device answers 409 revoked', async () => {
+  // Substitute only the room: the revoke acknowledgement never succeeds, so
+  // the index keeps a disabled record that a rename must refuse.
+  const room = `
+    import {DurableObject} from 'cloudflare:workers';
+    export class RelayRoom extends DurableObject {
+      async fetch(req) {
+        if (new URL(req.url).pathname === '/internal/status')
+          return Response.json({sides:{npc:true,mac:true},last_seen_ms:100});
+        return new Response(null,{status:503});
+      }
+    }`;
+  const token = 'revoked-rename-'.repeat(3);
+  const mf = makeRelay({ADMIN_KEY:token}, undefined, room);
+  try {
+    const api = management(mf, token);
+    const {body:a} = await api('POST', '', {name:'to disable'});
+    const path = '/' + a.device_id;
+    assert.equal((await api('DELETE', path, undefined, 1)).status, 503);
+    const [disabled] = (await api('GET')).body.devices;
+    assert.equal(disabled.revoked, true);
+    const denied = await api('PATCH', path, {name:'retry name'}, 2);
+    assert.equal(denied.status, 409);
+    assert.deepEqual(denied.body, {error:'revoked'});
+  } finally { await mf.dispose(); }
+});
+
+test('reserved route prefixes reject case variants while /admin stays exact', async () => {
+  const token = 'case-prefix-'.repeat(3);
+  const mf = makeRelay({ADMIN_KEY:token});
+  try {
+    const id = 'c'.repeat(32);
+    for (const [method, path] of [
+      ['GET', '/Admin/devices'],
+      ['GET', '/ADMIN/audit'],
+      ['POST', '/Register/' + id],
+      ['GET', '/Relay/' + id + '/npc'],
+      ['GET', '/Internal/status'],
+    ]) {
+      const res = await mf.dispatchFetch(ORIGIN + path, {method, headers:{Authorization:'Bearer ' + token}});
+      assert.equal(res.status, 404, method + ' ' + path);
+      assert.equal(await res.text(), 'not found');
+    }
+    assert.equal((await management(mf, token)('GET')).status, 200);
+  } finally { await mf.dispose(); }
+});

@@ -28,6 +28,10 @@ PAGE_HTML_FILE=path/index.html sh scripts/relay-deploy.sh    # 默认页面改�
 
 注意：`PAGE_HTML_FILE` 会把 `cloud/relay/wrangler.jsonc` 重写为纯 JSON（丢注释）；脚本部署该配置（与根配置同一 Worker 名 `nps-relay`），完成后打印旧版注册与两端接入示例。
 
+## 两种部署入口的配置关系
+
+根 `wrangler.jsonc` 供 Deploy Button 使用，`main` 为 `cloud/relay/index.mjs`；`cloud/relay/wrangler.jsonc` 供 `relay-deploy.sh` 使用，`main` 为 `index.mjs`。两者声明同一 Worker 名 `nps-relay` 及相同的 DO 绑定与迁移，指向同一份入口代码。`relay-deploy.sh` 的 `PAGE_TARGET`/`PAGE_HTML` 只写入子配置；此后再用 Deploy Button 按根配置重新部署，会把页面变量覆盖回空值。自定义页面在部署完成后应改用 Dashboard → Settings → Variables 维护，不依赖任一仓库配置。
+
 ## 启用管理模式（ADMIN_KEY）
 
 ```sh

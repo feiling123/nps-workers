@@ -72,3 +72,16 @@ sh scripts/build-npc.sh windows-arm64 wss://relay-demo.example.workers.dev 6f000
 - macOS：用 launchd 添加一个指向 npc 二进制的 LaunchAgent，登录时启动。
 - Linux：写 user 级 systemd 单元并 `systemctl --user enable`，配 Restart=always。
 - Windows：在任务计划程序中创建“登录时运行”的任务，动作指向 npc.exe。
+
+## 五、首次试运行（真实设备）
+
+- 先用显式参数模式验证连通与鉴权（不先分发注入版）：
+  `./npc -ws <中继地址> -key <设备密钥> -target 127.0.0.1:9`；或直接运行
+  `sh scripts/device-selfcheck.sh <npc路径> <中继地址> <密钥64hex> [观察秒数=8]`。
+  脚本在观察窗口内等待 ready 并校验进程存活：PASS 退出码 0（中继可达、
+  鉴权通过），FAIL 退出码 1（附最后 5 行输出），参数错误 2；结束自动清理
+  子进程。
+- 通过后再分发注入版二进制（零参数静默模式，成功时无任何输出）。
+- Windows 设备无该脚本：按同逻辑手动执行
+  `npc.exe -ws <地址> -key <密钥> -target 127.0.0.1:9`，观察是否打印
+  `ready` 且进程持续存活。

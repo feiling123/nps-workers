@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 @MainActor
@@ -82,7 +83,14 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                 disconnect()
                 await pending?.value
                 guard token.isEmpty && rows.isEmpty && events.isEmpty && !connected && !busy else { exit(2) }
+                do {
+                    try await Self.runPresentationChecks()
+                } catch {
+                    print("FAIL: admin window presentation scenarios could not run")
+                    exit(2)
+                }
                 print("PASS: admin window conflict recovery, audit, duplicate refresh and disconnect during request")
+                print("PASS: admin window 401/403 denial and 409 limit/revoked notices")
                 exit(0)
             }
         } else { NSApp.activate(ignoringOtherApps: true) }
@@ -231,6 +239,171 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             }
             return try await client.issue(token, replacing: device)
         }
+    }
+
+    /// --window-test 补充场景（R12E）：本地 HTTP 桩驱动 401/403 连接拒绝与 409 冲突提示，
+    /// 断言用户可见文案；仅回环、合成数据，不新增错误类别，也不触任何真实网络。
+    private static func runPresentationChecks() async throws {
+        let token = String(repeating: "k", count: 48)
+        // 连接（⌘D 未连接态）时密钥错误：401 与 403 都应回到未连接并提示检查管理员密钥。
+        for code in [401, 403] {
+            let stub = try AdminHttpStub { (_: String, _: String) -> (Int, String) in (code, "") }
+            let window = AdminWindow(localPort: stub.port)
+            window.token = token
+            window.connect()
+            await window.job?.value
+            guard !window.connected, window.status.contains("密钥") else {
+                print("FAIL: connect \(code) should return to disconnected with key notice")
+                exit(2)
+            }
+            window.disconnect()
+            stub.stop()
+        }
+        let empty = "{\"now_ms\":1000,\"devices\":[]}"
+        do {
+            // 新建设备：服务端 409 limit_reached，提示须含「上限」。
+            let stub = try AdminHttpStub { (method: String, path: String) -> (Int, String) in
+                if method == "GET", path == "/admin/devices" { return (200, empty) }
+                return (409, "")
+            }
+            let window = AdminWindow(localPort: stub.port)
+            window.token = token
+            window.connect()
+            await window.job?.value
+            guard window.connected else { print("FAIL: stub list should connect"); exit(2) }
+            window.perform { try await window.client.issue(window.token, name: "超限设备") }
+            await window.job?.value
+            guard window.status.contains("上限") else { print("FAIL: 409 limit should mention cap"); exit(2) }
+            window.disconnect()
+            stub.stop()
+        }
+        do {
+            // 对已撤销设备改名：服务端 409 revoked，提示须含「撤销」或「状态」。
+            let stub = try AdminHttpStub { (method: String, _: String) -> (Int, String) in
+                if method == "GET" { return (200, empty) }
+                return (409, "")
+            }
+            let window = AdminWindow(localPort: stub.port)
+            window.token = token
+            window.connect()
+            await window.job?.value
+            let revoked = AdminSnapshot.Device(
+                record_id: String(repeating: "1", count: 32),
+                device_id: String(repeating: "a", count: 32),
+                name: "已撤销", created_ms: 100, revision: 1, revoked: true,
+                online: false, last_seen_ms: 100,
+                sides: AdminSnapshot.Sides(npc: false, mac: false))
+            window.perform { try await window.client.update(window.token, device: revoked, name: "改名"); return nil }
+            await window.job?.value
+            guard window.status.contains("撤销") || window.status.contains("状态") else {
+                print("FAIL: 409 revoked should mention revoked or state")
+                exit(2)
+            }
+            window.disconnect()
+            stub.stop()
+        }
+    }
+}
+
+/// --window-test 场景专用本地 HTTP 桩：仅监听 127.0.0.1，按方法与路径返回预设
+/// 状态码与固定 JSON；不解析业务、不落盘、不访问真实网络。
+private final class AdminHttpStub {
+    private let fd: Int32
+    private let lock = NSLock()
+    private var closed = false
+    let port: UInt16
+
+    init(respond: @escaping (_ method: String, _ path: String) -> (Int, String)) throws {
+        let sock = socket(AF_INET, SOCK_STREAM, 0)
+        guard sock >= 0 else { throw CocoaError(.fileReadUnknown) }
+        fd = sock
+        var reuse: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(sock, 8) == 0 else { Darwin.close(sock); throw CocoaError(.fileReadUnknown) }
+        var local = sockaddr_in()
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let named = withUnsafeMutablePointer(to: &local) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(sock, $0, &size) }
+        }
+        guard named == 0 else { Darwin.close(sock); throw CocoaError(.fileReadUnknown) }
+        port = UInt16(bigEndian: local.sin_port)
+        DispatchQueue.global().async { [weak self] in
+            guard let self else { return }
+            while true {
+                let client = accept(self.fd, nil, nil)
+                guard client >= 0 else { return }
+                self.serve(client, respond)
+            }
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !closed {
+            closed = true
+            Darwin.close(fd)
+        }
+    }
+
+    private func serve(_ client: Int32, _ respond: (_ method: String, _ path: String) -> (Int, String)) {
+        defer { Darwin.close(client) }
+        var received = [UInt8]()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        var headEnd = -1
+        while headEnd < 0 {
+            let count = recv(client, &chunk, chunk.count, 0)
+            guard count > 0 else { return }
+            received.append(contentsOf: chunk[0..<count])
+            headEnd = Self.headerEnd(of: received) ?? -1
+        }
+        let head = String(decoding: received[0..<headEnd], as: UTF8.self)
+        let lines = head.split(separator: "\r\n")
+        let parts = (lines.first ?? "").split(separator: " ")
+        guard parts.count >= 2 else { return }
+        var length = 0
+        for line in lines.dropFirst() {
+            let pair = line.split(separator: ":", maxSplits: 1)
+            if pair.count == 2, pair[0].lowercased() == "content-length" {
+                length = Int(pair[1].trimmingCharacters(in: .whitespaces)) ?? 0
+            }
+        }
+        while received.count < headEnd + 4 + length {
+            let count = recv(client, &chunk, chunk.count, 0)
+            guard count > 0 else { break }
+            received.append(contentsOf: chunk[0..<count])
+        }
+        let (status, body) = respond(String(parts[0]), String(parts[1]))
+        let reasons = [200: "OK", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 409: "Conflict"]
+        let reply = "HTTP/1.1 \(status) \(reasons[status] ?? "Error")\r\ncontent-type: application/json\r\n"
+            + "content-length: \(body.utf8.count)\r\nconnection: close\r\n\r\n" + body
+        let bytes = [UInt8](reply.utf8)
+        var sent = 0
+        while sent < bytes.count {
+            let size = bytes.withUnsafeBufferPointer {
+                Darwin.send(client, $0.baseAddress! + sent, bytes.count - sent, 0)
+            }
+            guard size > 0 else { return }
+            sent += size
+        }
+    }
+
+    private static func headerEnd(of bytes: [UInt8]) -> Int? {
+        guard bytes.count >= 4 else { return nil }
+        for index in 0...bytes.count - 4 where bytes[index] == 13 && bytes[index + 1] == 10
+            && bytes[index + 2] == 13 && bytes[index + 3] == 10 {
+            return index
+        }
+        return nil
     }
 }
 

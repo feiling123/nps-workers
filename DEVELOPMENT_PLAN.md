@@ -197,3 +197,4 @@ P1～P5 对应技术设计第 6 节的五个阶段。P0 和 P6 补充工程准�
 | 2026-12-17 | P1、P2、P4 本地联调 | Herdr 三位 Pi 与 Codex | R12B 本地通过 | 设备管理窗口、身份轮换和撤销、并发容量边界、集成验收 | 云端及双 Mac 实机未测 | [R12B](coordination/R12B/RESULT.md) |
 | 2026-12-17 | R12C | Herdr 三位 Pi 与 Codex | 本地通过 | 并发冲突、审计保留、字段校验 | 跨机与真实云端未测 | [R12C](coordination/R12C/RESULT.md) |
 | 2026-12-17 | P4-03、P6-03 | Herdr 三位 Pi 与 Codex | R12D 本地通过 | git 基线提交、云端 E2E 脚本入库、NPC 六平台交叉编译、部署文档；修复 -wss/-target/全角括号三处真实缺陷 | GitHub 推送与真实部署待所有者执行 | [R12D](coordination/R12D/RESULT.md) |
+| 2026-12-17 | P2-01、P6-03 | Herdr 三位 Pi 与 Codex | R12E 本地通过 | relay 错误码测试 22 项、管理窗口 401/409 呈现、设备自检脚本、发布清单 | 真实云端错误交互未测 | [R12E](coordination/R12E/RESULT.md) |
