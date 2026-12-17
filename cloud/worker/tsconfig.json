@@ -1,0 +1,7 @@
+{
+ "compilerOptions": {
+  "strict": true, "target": "ES2022", "module": "NodeNext", "noEmit": true,
+  "lib": ["ES2022","DOM"], "noUncheckedIndexedAccess": true
+ },
+ "include": ["index.ts"]
+}

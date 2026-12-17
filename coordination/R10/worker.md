@@ -1,0 +1,1 @@
+只新增 cloud/local/presence-contract.mjs，导出 async function checkContract(dispatch,db)。由协调者传入隔离空库和已封装的 dispatch(path,options) 可调用 /observe 和 /list，body 传 JSON 字符串，content-type 自动。测试空列表、无效多余字段拒绝、平台冲突不写入、未知路由不开放、并发注册容量30和31拒绝、第30台仍能更新、坏行整批503。只 node --check，不运行网络或改其他文件。

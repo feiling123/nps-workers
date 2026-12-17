@@ -1,0 +1,1 @@
+仅新增 scripts/batch-input.py，Python 标准库命令行，参数是已编译本地离线报告程序路径。按本轮契约逐个调用 -id，不用 shell，每个设超时；核验每条四字段和值、平台架构、ID 和时间，全部成功才向 stdout 输出一个 JSON 数组，失败 stdout 为空且 stderr 简短不含原始数据。自测用 build/pi/report 下临时二进制及模拟失败样本，不写共享输入文件。不改产品代码。

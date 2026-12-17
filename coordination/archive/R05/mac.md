@@ -1,0 +1,1 @@
+只新增 macos/LocalCapture.swift，纯 Foundation 结构体 LocalCapture，默认 init()，mutating func accept(_ data: Data, now: Date) throws，单条五字段快照，复用 StatusSnapshot.parse，要求同一 ID、平台架构一致，reportedAt 严格递增、observedAt 不回退。失败不改变状态。private(set) var latest: StatusSnapshot?，private(set) var count: Int。仅用 swiftc -typecheck 与 StatusSnapshot.swift 做类型检查。不要做 UI。尽快完成。

@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>设备清单 · nps-workers</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6f8;color:#152f3c;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header div{max-width:1160px;margin:auto;padding:0 24px}
+header{background:#102f3c;color:white}
+header div,nav,.tools,.heading{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+header div{padding-block:18px;justify-content:space-between}
+b{letter-spacing:.05em}small,dt{color:#516876}header small{color:#a4e3d4}
+h1{font-size:27px;margin:30px 0 3px}h2{font-size:20px;margin:32px 0 6px}
+.tools{margin:16px 0;gap:9px}
+input,select,button{background:white;border:1px solid #ccd9df;border-radius:8px;padding:9px 12px;color:inherit;font:inherit}
+input{width:min(100%,320px)}nav{margin:20px 0 0;gap:7px}button,select{cursor:pointer}
+button:hover,select:hover{background:#edf6f5}button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #2278bb;outline-offset:2px}
+nav button::after{content:attr(data-count);font-size:13px;margin-left:8px;opacity:.85}
+nav button[aria-pressed=true]{background:#126a61;color:white;border-color:#126a61}
+.box,article,dialog{background:white;border:1px solid #dce5ea;border-radius:12px;overflow:auto}
+table{border-collapse:collapse;text-align:left;width:100%;white-space:nowrap;font-size:14px}
+td,th{padding:12px 15px;border-bottom:1px solid #edf1f3}th{background:#e6edf1;font-weight:500}
+tr:last-child td{border:0}tbody tr:hover{background:#f6fbfb}
+.device{border:none;color:#09675e;font-weight:650;padding:0;background:transparent;text-align:left}
+.device:hover{text-decoration:underline}td small{display:block;font-family:monospace}
+span{background:#eaf0f3;border-radius:6px;padding:4px 9px;font-size:13px}
+[data-state=在线] span{background:#dcf5ea;color:#0a6656}[data-state=逾期] span{background:#fff0ce;color:#894400}
+[data-state=休眠] span{background:#e7eefb;color:#345b96}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(208px,1fr));gap:12px;margin:14px 0 36px}
+article{padding:16px}article strong{display:block;font-size:20px;margin:8px 0}
+#empty{text-align:center;padding:14px}#count{margin-left:auto}
+dialog{width:min(430px,92%);padding:24px;color:inherit}
+dialog::backdrop{background:#0c233878}.heading{justify-content:space-between}.heading h2{margin:0}
+dl{display:grid;grid-template-columns:1fr 1.4fr;gap:0;margin:16px 0}
+dt,dd{padding:9px 0;border-top:1px solid #edf1f3;margin:0;overflow-wrap:anywhere}
+#audit{margin-bottom:40px}
+@media(max-width:800px){
+ main,header div{padding-inline:16px}header div{gap:5px}h1{margin-top:18px}
+ nav{gap:5px}nav button{padding:7px 9px;font-size:14px}
+ .tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ input,#count{grid-column:1/-1;width:100%}select{min-width:0}
+ #inventory{background:transparent;border:0;border-radius:0}
+ #inventory table,#inventory tbody{display:block}#inventory thead{display:none}
+ #inventory tr:not([hidden]){display:grid;grid-template-columns:1fr 1fr;background:white;border:1px solid #dce5ea;border-radius:12px;padding:12px;margin-bottom:10px}
+ #inventory td{padding:5px 3px;border:0;white-space:normal;overflow-wrap:anywhere}
+ #inventory td:first-child{grid-column:1/-1;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #edf1f3;padding-bottom:10px;margin-bottom:5px}
+ #inventory td[data-label]::before{display:block;content:attr(data-label);color:#516876;font-size:12px;margin-bottom:3px}
+}
+</style>
+<header><div><b>nps-workers</b><small>离线预览 · 模拟数据 · {{.Date}}</small></div></header>
+<main>
+<h1>设备清单</h1>
+<small>离线看板不显示代理状态。当前为本地快照，未连接 Cloudflare。选择设备名称查看详情。状态旁的数字表示快照总数。</small>
+<nav aria-label="连接状态"><button aria-pressed="true">全部</button><button>在线</button><button>休眠</button><button>逾期</button><button>离线</button><button>未知</button></nav>
+<div class="tools">
+<input type="search" id="search" aria-label="搜索设备" placeholder="搜索名称、ID、分组或平台">
+<select id="group" aria-label="分组"><option value="">全部分组</option></select>
+<select id="mode" aria-label="连接模式"><option value="">全部模式</option></select>
+<select id="config" aria-label="配置状态"><option value="">全部配置状态</option></select>
+<button id="reset">清除筛选</button>
+<small id="count" aria-live="polite">{{len .Rows}} 台设备</small></div>
+<div id="inventory" class="box"><table aria-label="设备清单"><thead><tr><th>名称 / ID</th><th>分组</th><th>平台</th><th>授权</th><th>连接模式</th><th>连接状态</th><th>配置状态</th><th>最近同步 (UTC)</th></tr></thead>
+<tbody>
+{{range .Rows}}<tr data-state="{{.Status}}" data-mode="{{.Mode}}" data-group="{{.Group}}" data-config="{{.ConfigStatus}}"><td><button class="device" aria-haspopup="dialog" data-version="{{.Version}}">{{.Name}}</button><small>{{.ID}}</small></td><td data-label="分组">{{.Group}}</td><td data-label="平台">{{.Platform}}</td><td data-label="授权">{{.Authorization}}</td><td data-label="连接模式">{{.Mode}}</td><td data-label="连接状态"><span>{{.Status}}</span></td><td data-label="配置状态">{{.ConfigStatus}}</td><td data-label="最近同步 (UTC)">{{stamp .LastSync}}</td></tr>
+{{end}}</tbody></table>
+<p hidden id="empty">没有匹配的设备，请调整筛选条件。</p></div>
+<dialog id="details" aria-labelledby="name">
+<div class="heading"><h2 id="name"></h2><form method="dialog"><button>关闭</button></form></div>
+<dl id="fields"></dl><small>快照只显示模拟状态，不能据此确认实时连接或访问权限。</small>
+</dialog>
+<h2>资源用量</h2><small>离线看板不显示代理状态。仅显示预算或本地导入值，未知用量不按零计算。</small>
+<div class="grid">{{range .Metrics}}<article>{{.Name}}{{if eq .Alert 90}} <span style="color:#942a17">90% 警告</span>{{else if eq .Alert 70}} <span style="color:#804700">70% 提醒</span>{{end}}<strong>{{if .Disabled}}未启用{{else if .Known}}{{.Used}} {{.Unit}}{{else}}未知{{end}}</strong><small>{{if .Limit}}预算 {{.Limit}} {{.Unit}} · {{.Period}}{{else}}仅统计{{end}}</small><br><small>{{.Source}}{{if .Estimated}} · 估算{{end}} · 更新 {{stamp .UpdatedAt}} UTC</small></article>{{end}}</div>
+<details style="margin:24px 0"><summary style="cursor:pointer">容量预测 · 7 轮测试计划</summary>
+<p>下表为每轮全程预测，含两台 Agent。每台 Agent 每日建立 4 次连接，发出 100 次管理请求，其中 20 次进入 DO。长连设备每日建立 4 次连接，每分钟上报一次。定时设备每 10 小时同步一次。</p>
+<div class="box"><table aria-label="测试容量预测"><thead><tr><th>轮次</th><th>长连 / 定时</th><th>时长</th><th>Workers 请求</th><th>入站消息</th><th>DO 请求</th><th>实测结果</th></tr></thead>
+<tbody>{{range .Forecasts}}<tr><td>{{.ID}}</td><td>{{.Persistent}} / {{.Periodic}}</td><td>{{.Hours}} h</td><td>{{printf "%.1f" .Workers}}</td><td>{{.Messages}}</td><td>{{.DO}}</td><td>未测</td></tr>{{end}}</tbody></table></div>
+<small>定时请求按跨日平均值估算。C07 为两天合计，不能与单日配额直接比较。消息量不能推算 DO 计费时长。</small></details>
+{{if .Events}}<h2>审计记录 · 模拟数据</h2>
+<div class="box" id="audit"><table aria-label="模拟审计记录"><thead><tr><th>时间 (UTC)</th><th>操作者</th><th>设备 ID</th><th>操作</th><th>结果</th></tr></thead>
+<tbody>{{range .Events}}<tr><td>{{.Time}}</td><td>{{.Actor}}</td><td>{{.Device}}</td><td>{{.Action}}</td><td>{{.Result}}</td></tr>{{end}}</tbody></table></div>{{end}}
+<details style="margin:24px 0 48px"><summary style="cursor:pointer">故障与恢复演示 · 查看 6 个模拟场景</summary>
+<p>示例说明同一次变更在不同情况下如何显示。恢复连接后仍需核对保存与应用版本。</p>
+<div class="box"><table aria-label="模拟故障"><thead><tr><th>模拟情形</th><th>服务状态</th><th>当前变更</th><th>可编辑</th><th>指标来源</th></tr></thead>
+<tbody>{{range .Scenarios}}<tr><td>{{.Label}}</td><td>{{.View.Status}}</td><td>{{.View.SaveStatus}}</td><td>{{if .View.ReadOnly}}只读{{else}}允许{{end}}</td><td>{{if .View.MetricsKnown}}可用{{else}}未知{{end}}</td></tr>{{end}}</tbody></table></div></details>
+</main>
+<script>
+const find=id=>document.getElementById(id);
+const rows=[...document.querySelectorAll('#inventory tbody tr')];
+const buttons=[...document.querySelectorAll('nav button')];
+const keys=['mode','group','config'];
+let statusFilter='全部';
+function filter(){
+ const q=find('search').value.trim().toLowerCase();
+ let shown=0;
+ for(const row of rows){
+  row.hidden=(statusFilter!=='全部' && row.dataset.state!==statusFilter)
+   ||keys.some(k=>find(k).value && row.dataset[k]!==find(k).value)
+   ||!row.textContent.toLowerCase().includes(q);
+  if(!row.hidden)shown++;
+ }
+ find('empty').hidden=shown>0;
+ find('count').textContent=shown+' / '+rows.length+' 台设备';
+}
+function setStatus(btn){
+ statusFilter=btn.textContent;
+ buttons.forEach(b=>b.setAttribute('aria-pressed',String(b===btn)));
+ filter();
+}
+for(const btn of buttons){
+ btn.dataset.count=rows.filter(r=>btn.textContent==='全部'||r.dataset.state===btn.textContent).length;
+ btn.onclick=()=>setStatus(btn);
+}
+for(const key of keys){
+ for(const v of new Set(rows.map(r=>r.dataset[key]))) if(v)find(key).add(new Option(v,v));
+ find(key).onchange=filter;
+}
+find('search').oninput=filter;
+find('reset').onclick=()=>{
+ for(const key of [...keys,'search'])find(key).value='';
+ setStatus(buttons[0]);
+};
+for(const row of rows){
+ const button=row.querySelector('.device');
+ button.onclick=()=>{
+  find('name').textContent=button.textContent;
+  const fields=find('fields');
+  fields.replaceChildren();
+  const add=(label,value)=>{
+   const dt=document.createElement('dt'),dd=document.createElement('dd');
+   dt.textContent=label;
+   dd.textContent=value||'未知';
+   fields.append(dt,dd);
+  };
+  add('设备 ID',row.querySelector('small').textContent);
+  add('NPC 版本',button.dataset.version);
+  for(const cell of row.querySelectorAll('[data-label]'))add(cell.dataset.label,cell.textContent);
+  find('details').showModal();
+ };
+}
+setStatus(buttons[0]);
+</script>

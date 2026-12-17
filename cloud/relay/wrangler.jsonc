@@ -1,0 +1,22 @@
+// One-command deployment manifest for the nps relay worker (relay-v1, M3).
+// Deployment stays a manual owner action; this batch only validates the
+// configuration with `wrangler deploy --dry-run`.
+{
+  "name": "nps-relay",
+  "main": "index.mjs",
+  "compatibility_date": "2025-10-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY", "class_name": "RelayRoom" },
+      { "name": "INDEX", "class_name": "DeviceIndex" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": [ "RelayRoom" ] },
+    { "tag": "v2", "new_sqlite_classes": [ "DeviceIndex" ] }
+  ],
+  "vars": {
+    "PAGE_HTML": "",
+    "PAGE_TARGET": ""
+  }
+}

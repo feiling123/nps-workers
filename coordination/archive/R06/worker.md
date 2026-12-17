@@ -1,0 +1,1 @@
+只新增 cloud/local/capture-test.mjs 导出 async function checkCapture(db)，复用 recordLocal，传入已迁移空库。断言正常首次及更新、无效字段或时间、过期和重复、平台变化、禁用后拒收，且失败不污染原记录。无效首次不得留下设备。只用本地 D1 参数和 node:assert/strict。不启动服务，只做 node --check，由协调者执行集成。请尽快交接。

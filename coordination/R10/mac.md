@@ -1,0 +1,1 @@
+只新增 macos/PresenceFilter.swift 和 macos/tests/PresenceFilterTests.swift，实现 enum PresenceFilter，static func rows(_ snapshot: Presence, query: String, mode: Int) -> [Presence.Device]，按设备 ID、平台或架构不区分大小写搜索，mode 0全部1在线2离线，在线优先、lastSeenMS 倒序、ID升序。写独立 @main 测试并编译自测。不要做界面。

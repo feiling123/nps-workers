@@ -1,0 +1,1 @@
+仅改 npc/report/main.go、npc/report/main_test.go、npc/README.md。完成离线命令行验收。明确 -id 缺值、显式空值、重复、非法值、未知参数和多余位置参数的失败行为，帮助正常退出。无参数仍随机生成 ID。成功只向 stdout 输出一行四字段 JSON，失败 stdout 为空，错误信息不回显输入值。测试捕获 stdout、stderr 和退出码，可抽出可测的 run 函数。保留原有 6 项测试和无网络约束。执行 GOCACHE="$PWD/build/pi/report/cache" GOPROXY=off go test -count=1 ./npc/report，更新本模块使用示例。

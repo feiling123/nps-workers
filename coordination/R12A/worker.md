@@ -1,0 +1,1 @@
+限 cloud/local/presence-worker.mjs 和新增 cloud/local/presence-worker.test.mjs，可读 cloud/local/monitor-server.mjs 的表定义。修正 /list 对损坏状态的检查（最多30台、时间戳必须为正、ID不重复），保持只读字段和接口不变。用 node:test + node:sqlite 内存数据库模拟 D1 prepare/bind/run/first/all 跑真实 SQL，覆盖空、写入更新、冲突、满30台和已有设备更新、排序、15秒边界、异常数据及非法输入。不联网不加依赖。保持改动简洁。

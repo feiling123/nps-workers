@@ -1,0 +1,1 @@
+只新增 macos/AdminAudit.swift。Foundation 下 struct AdminAudit: Decodable，嵌套 Event: Decodable，字段名使用看板 snake_case，时间 Int64，其余 String。static func parse(_ data: Data) throws -> AdminAudit 严格按看板校验，JSONSerialization 校验键集合后自动 JSONDecoder，任何未知字段或错误值整批拒绝，不回显原文。60行以内。只实现数据模型。

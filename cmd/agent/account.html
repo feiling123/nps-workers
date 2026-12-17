@@ -1,0 +1,95 @@
+<section id="account-demo" aria-labelledby="account-title">
+<style>
+#account-demo{max-width:1160px;margin:0 auto 40px;padding:0 24px;color:#152f3c;font:15px/1.6 system-ui,sans-serif}
+#account-demo [hidden]{display:none}
+#account-demo .account-card{background:white;border:1px solid #dce5ea;border-radius:12px;padding:16px;margin-top:12px}
+#account-demo .account-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#account-demo .account-row+.account-row{border-top:1px solid #edf1f3;padding-top:12px;margin-top:12px}
+#account-demo button{background:white;color:inherit;padding:8px 12px;border-radius:8px;border:1px solid #ccd9df;font:inherit;cursor:pointer}
+#account-demo button:hover{border-color:#126a61}
+#account-demo #account-primary{background:#126a61;color:white}
+#account-demo #account-revoke{color:#983127}
+#account-demo #account-message{margin:10px 0;color:#126a61}
+#account-demo small{color:#516876;overflow-wrap:anywhere}
+@media(max-width:800px){#account-demo{padding-inline:16px}}
+</style>
+<h2 id="account-title">管理员账户 · 离线演示</h2>
+<small>以下身份和电脑均为虚构。操作只影响本卡片，刷新后重置，不执行真实登录或撤销。</small>
+<div class="account-card">
+<div class="account-row"><div><strong>林沐 · 所有者</strong><br><small>owner@example.invalid · console.example.invalid</small></div>
+<span id="account-state">未登录</span></div>
+<div class="account-row" id="account-computers" hidden>
+<div><strong>个人笔记本</strong> · macOS · 本机<br><small>当前登录</small></div>
+<button type="button" id="account-logout">退出本机</button>
+</div>
+<div class="account-row" id="account-other" hidden>
+<div><strong>书房电脑</strong> · macOS<br><small id="account-remote-state">已登录</small></div>
+<button type="button" id="account-revoke">撤销书房电脑登录</button>
+</div>
+<p role="status" id="account-message">请核对演示账号及服务域名。</p>
+<div class="account-row">
+<div>
+<button type="button" id="account-primary">模拟登录</button>
+<button type="button" id="account-cancel" hidden>取消</button>
+</div>
+<div>
+<button type="button" id="account-expire" hidden>模拟到期</button>
+<button type="button" id="account-reset">重置演示</button>
+</div>
+</div>
+</div>
+<script>
+(()=>{
+ const get=key=>document.getElementById('account-'+key);
+ const labels={
+  idle:['未登录','模拟登录','请核对演示账号及服务域名。'],
+  login:['身份复核','模拟批准第二因素','正在确认林沐的本机登录。仅需模拟批准，无需输入任何凭证。'],
+  active:['已登录','','已确认演示身份。退出本机不会影响另一台电脑。'],
+  confirm:['等待确认','确认撤销','书房电脑将退出登录，个人笔记本保持登录。继续后需再次验证。'],
+  verify:['身份复核','模拟批准第二因素','本次批准仅用于撤销书房电脑的登录。'],
+  expired:['已过期','重新模拟登录','本机登录或复核已到期，未完成的操作已取消。']
+ };
+ let phase='idle',revoked=false;
+ function render(next,message){
+  phase=next;
+  const [label,action,hint]=labels[phase];
+  const active=phase==='active',pending=['confirm','verify'].includes(phase);
+  get('state').textContent=label;
+  get('message').textContent=message||hint;
+  get('primary').hidden=active;
+  get('primary').textContent=action;
+  get('cancel').hidden=!pending && phase!=='login';
+  get('expire').hidden=!pending && !active && phase!=='login';
+  get('computers').hidden=get('other').hidden=!active && !pending;
+  get('logout').hidden=!active;
+  get('remote-state').textContent=revoked?'已撤销':'已登录';
+  get('revoke').hidden=!active||revoked;
+ }
+ get('primary').onclick=()=>{
+  switch(phase){
+   case 'idle':case 'expired':render('login');break;
+   case 'login':render('active');break;
+   case 'confirm':render('verify');break;
+   case 'verify':revoked=true;render('active','已模拟撤销书房电脑的登录。');break;
+  }
+  if(phase==='active')get('logout').focus();
+ };
+ get('cancel').onclick=()=>{
+  if(phase==='login')render('idle','已取消登录。');
+  else if(['confirm','verify'].includes(phase))render('active','已取消撤销，两台电脑仍登录。');
+  get(phase==='active'?'revoke':'primary').focus();
+ };
+ get('revoke').onclick=()=>{
+  if(phase==='active'&&!revoked){render('confirm');get('primary').focus()}
+ };
+ get('logout').onclick=()=>{
+  if(phase==='active'){render('idle','已退出本机。');get('primary').focus()}
+ };
+ get('expire').onclick=()=>{
+  if(!get('expire').hidden){render('expired');get('primary').focus()}
+ };
+ get('reset').onclick=()=>{revoked=false;render('idle');get('primary').focus()};
+ render('idle');
+})();
+</script>
+</section>

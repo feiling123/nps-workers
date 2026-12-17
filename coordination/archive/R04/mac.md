@@ -1,0 +1,1 @@
+只改 macos/StatusView.swift 和 macos/README.md。给现有 checkUI 增加可选 --check-batch-pair 参数。在此标志下读取 build/batch-before.json 和 build/batch-after.json（由协调者从 R03 输出拆出），走与手动操作相同的本地文件读取、解析、显示和比较逻辑，在 AppKit 中断言第二份较新，第一份未被覆盖，清空后无旧结果。两份上报仅相差 1 毫秒，界面 UTC 时间显示应保留毫秒，更新已有断言与使用说明。不要运行 GUI 或改 Main.swift。做类型检查，交接完成即可。

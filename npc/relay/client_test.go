@@ -1,0 +1,507 @@
+package relay
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// testServer 是测试内实现的回环 WebSocket 中继服务器：完成升级握手、
+// HMAC 挑战应答核对，并转发收到的 relay 帧。全程仅本机回环。
+type testServer struct {
+	t        *testing.T
+	key      []byte
+	listener net.Listener
+	conn     net.Conn
+	br       *bufio.Reader
+	mu       sync.Mutex
+	frames   chan Frame
+	pongs    chan []byte
+}
+
+func startRelayServer(t *testing.T, key []byte) *testServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newRelayServer(t, key, listener)
+}
+
+// newRelayServer 在给定监听器（可为 tls.NewListener 包装）上启动
+// 测试中继服务器，逻辑与明文版完全一致。
+func newRelayServer(t *testing.T, key []byte, listener net.Listener) *testServer {
+	t.Helper()
+	server := &testServer{
+		t:        t,
+		key:      key,
+		listener: listener,
+		frames:   make(chan Frame, 256),
+		pongs:    make(chan []byte, 8),
+	}
+	t.Cleanup(func() {
+		listener.Close()
+		if server.conn != nil {
+			server.conn.Close()
+		}
+	})
+	go server.accept()
+	return server
+}
+
+func (s *testServer) address() string { return s.listener.Addr().String() }
+
+func (s *testServer) accept() {
+	conn, err := s.listener.Accept()
+	if err != nil {
+		return
+	}
+	s.conn = conn
+	s.br = bufio.NewReader(conn)
+	s.serve()
+}
+
+func (s *testServer) serve() {
+	// 1. 校验升级请求（客户端可能在 TLS 校验失败后直接断开，读失败即退出）。
+	request, err := http.ReadRequest(s.br)
+	if err != nil {
+		return
+	}
+	if request.Method != http.MethodGet || request.URL.Path != "/relay" {
+		s.t.Errorf("升级请求应为 GET /relay，得到 %s %s", request.Method, request.URL.Path)
+	}
+	if !strings.EqualFold(request.Header.Get("Upgrade"), "websocket") ||
+		!strings.Contains(strings.ToLower(request.Header.Get("Connection")), "upgrade") ||
+		request.Header.Get("Sec-WebSocket-Key") == "" ||
+		request.Header.Get("Sec-WebSocket-Version") != "13" {
+		s.t.Errorf("升级请求头部不符: %v", request.Header)
+	}
+	// 2. 应答 101。
+	response := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+		wsAccept(request.Header.Get("Sec-WebSocket-Key")) + "\r\n\r\n"
+	if err := s.writeRaw([]byte(response)); err != nil {
+		s.t.Errorf("写升级应答失败: %v", err)
+		return
+	}
+	// 3. JSON 文本挑战应答（对齐 cloud/relay/room.mjs）。
+	nonce := make([]byte, challengeSize)
+	if _, err := rand.Read(nonce); err != nil {
+		s.t.Errorf("生成挑战失败: %v", err)
+		return
+	}
+	challengeJSON, _ := json.Marshal(map[string]string{
+		"type":      "challenge",
+		"challenge": base64.StdEncoding.EncodeToString(nonce),
+	})
+	if err := s.writeFrame(true, opText, false, challengeJSON); err != nil {
+		s.t.Errorf("发送挑战失败: %v", err)
+		return
+	}
+	_, opcode, masked, answer, err := readWSFrame(s.br)
+	if err != nil || !masked || opcode != opText || !verifyResponse(s.key, nonce, answer) {
+		s.writeFrame(true, opText, false, []byte(`{"type":"denied"}`))
+		s.conn.Close()
+		return
+	}
+	if err := s.writeFrame(true, opText, false, []byte(`{"type":"welcome","role":"npc"}`)); err != nil {
+		s.t.Errorf("发送握手结果失败: %v", err)
+		return
+	}
+	// 4. 转发循环。
+	for {
+		_, opcode, masked, payload, err := readWSFrame(s.br)
+		if err != nil {
+			return
+		}
+		if !masked {
+			s.t.Errorf("客户端帧必须掩码")
+			return
+		}
+		switch opcode {
+		case opBinary:
+			frame, err := ReadFrame(bytes.NewReader(payload))
+			if err != nil {
+				s.t.Errorf("非法 relay 帧: %v", err)
+				return
+			}
+			select {
+			case s.frames <- frame:
+			default:
+				s.t.Error("帧通道溢出")
+			}
+		case opText:
+			s.t.Errorf("握手后不应出现文本帧")
+			return
+		case opPong:
+			select {
+			case s.pongs <- payload:
+			default:
+			}
+		case opClose:
+			s.writeFrame(true, opClose, false, nil)
+			s.conn.Close()
+			return
+		}
+	}
+}
+
+func (s *testServer) writeRaw(p []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.conn.Write(p)
+	return err
+}
+
+func (s *testServer) writeFrame(fin bool, opcode byte, masked bool, payload []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeWSFrame(s.conn, fin, opcode, masked, payload)
+}
+
+// send 向客户端发送一个 relay 帧。
+func (s *testServer) send(frame Frame) error {
+	encoded, err := frame.Marshal()
+	if err != nil {
+		return err
+	}
+	return s.writeFrame(true, opBinary, false, encoded)
+}
+
+// nextFrame 等待指定 flags 的帧，跳过心跳等无关帧。
+func (s *testServer) nextFrame(t *testing.T, timeout time.Duration, flags uint8) Frame {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case frame := <-s.frames:
+			if frame.Flags == flags {
+				return frame
+			}
+		case <-deadline:
+			t.Fatalf("等待 flags 0x%02x 帧超时", flags)
+		}
+	}
+}
+
+// readEvent 在超时内读取一次客户端事件（含错误）。
+func readEvent(t *testing.T, client *Client, timeout time.Duration) (Event, error) {
+	t.Helper()
+	type outcome struct {
+		event Event
+		err   error
+	}
+	channel := make(chan outcome, 1)
+	go func() {
+		event, err := client.Read()
+		channel <- outcome{event, err}
+	}()
+	select {
+	case got := <-channel:
+		return got.event, got.err
+	case <-time.After(timeout):
+		t.Fatal("客户端读取事件超时")
+		return Event{}, nil
+	}
+}
+
+// expectEvent 等待指定类型的事件，跳过心跳。
+func expectEvent(t *testing.T, client *Client, timeout time.Duration, kinds ...EventKind) Event {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		event, err := readEvent(t, client, time.Until(deadline))
+		if err != nil {
+			t.Fatalf("读取事件出错: %v", err)
+		}
+		for _, kind := range kinds {
+			if event.Kind == kind {
+				return event
+			}
+		}
+	}
+}
+
+// TestClientStreamsOverLoopback 完整流生命周期：本端 OPEN → 对端 ACK →
+// 双向 DATA → CLOSE；对端 OPEN 自动回 ACK。
+func TestClientStreamsOverLoopback(t *testing.T) {
+	key := []byte("loopback-device-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	if client.DeviceID() != DeviceID(key) {
+		t.Fatal("DeviceID 不符")
+	}
+
+	id, err := client.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, ok := client.State(id); !ok || state != StreamOpening {
+		t.Fatalf("新流应 opening: %v %v", state, ok)
+	}
+	if open := server.nextFrame(t, 500*time.Millisecond, FlagOpen); open.StreamID != id {
+		t.Fatalf("服务器应收到 OPEN: %+v", open)
+	}
+
+	server.send(Frame{StreamID: id, Flags: FlagAck})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventAck); event.StreamID != id {
+		t.Fatalf("应收到 ACK: %+v", event)
+	}
+	if state, _ := client.State(id); state != StreamActive {
+		t.Fatalf("确认后应 active: %v", state)
+	}
+
+	if err := client.Send(id, []byte("hello relay")); err != nil {
+		t.Fatal(err)
+	}
+	if data := server.nextFrame(t, 500*time.Millisecond, FlagData); data.StreamID != id || string(data.Payload) != "hello relay" {
+		t.Fatalf("服务器应收到 DATA: %+v", data)
+	}
+
+	server.send(Frame{StreamID: id, Flags: FlagData, Payload: []byte("server says")})
+	event := expectEvent(t, client, 500*time.Millisecond, EventData)
+	if event.StreamID != id || string(event.Data) != "server says" {
+		t.Fatalf("客户端应收到 DATA: %+v", event)
+	}
+
+	server.send(Frame{StreamID: id, Flags: FlagClose})
+	expectEvent(t, client, 500*time.Millisecond, EventClose)
+	if state, _ := client.State(id); state != StreamClosed {
+		t.Fatalf("关闭后应 closed: %v", state)
+	}
+
+	server.send(Frame{StreamID: 77, Flags: FlagOpen, Payload: []byte("10.0.0.9:80")})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventOpen); event.StreamID != 77 {
+		t.Fatalf("对端 OPEN 应成为事件: %+v", event)
+	}
+	if state, _ := client.State(77); state != StreamActive {
+		t.Fatalf("对端流应 active: %v", state)
+	}
+	if ack := server.nextFrame(t, 500*time.Millisecond, FlagAck); ack.StreamID != 77 {
+		t.Fatalf("客户端应自动回 ACK: %+v", ack)
+	}
+}
+
+// TestClientSplitData 超过 MaxPayload 的发送自动分帧（分帧边界）。
+func TestClientSplitData(t *testing.T) {
+	key := []byte("split-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	id, _ := client.Open()
+	server.nextFrame(t, 500*time.Millisecond, FlagOpen)
+	server.send(Frame{StreamID: id, Flags: FlagAck})
+	expectEvent(t, client, 500*time.Millisecond, EventAck)
+
+	data := make([]byte, MaxPayload+34465)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	if err := client.Send(id, data); err != nil {
+		t.Fatal(err)
+	}
+	first := server.nextFrame(t, 500*time.Millisecond, FlagData)
+	second := server.nextFrame(t, 500*time.Millisecond, FlagData)
+	if first.StreamID != id || second.StreamID != id ||
+		len(first.Payload) != MaxPayload || len(second.Payload) != 34465 ||
+		!bytes.Equal(append(append([]byte{}, first.Payload...), second.Payload...), data) {
+		t.Fatalf("分帧不符: %d + %d", len(first.Payload), len(second.Payload))
+	}
+}
+
+// TestClientMaxFrameOverWire 65535 字节边界帧经真实回环收发。
+func TestClientMaxFrameOverWire(t *testing.T) {
+	key := []byte("boundary-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	id, _ := client.Open()
+	server.nextFrame(t, 500*time.Millisecond, FlagOpen)
+	server.send(Frame{StreamID: id, Flags: FlagAck})
+	expectEvent(t, client, 500*time.Millisecond, EventAck)
+
+	payload := bytes.Repeat([]byte{0x5A}, MaxPayload)
+	server.send(Frame{StreamID: id, Flags: FlagData, Payload: payload})
+	event := expectEvent(t, client, 2*time.Second, EventData)
+	if len(event.Data) != MaxPayload || !bytes.Equal(event.Data, payload) {
+		t.Fatalf("大帧接收不符: %d", len(event.Data))
+	}
+	if err := client.Send(id, payload); err != nil {
+		t.Fatal(err)
+	}
+	if data := server.nextFrame(t, 2*time.Second, FlagData); !bytes.Equal(data.Payload, payload) {
+		t.Fatalf("大帧发送不符: %d", len(data.Payload))
+	}
+}
+
+// TestClientHeartbeat 固定周期发送心跳帧（streamID 0）。
+func TestClientHeartbeat(t *testing.T) {
+	key := []byte("heartbeat-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 25 * time.Millisecond, IdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for i := 0; i < 3; i++ {
+		beat := server.nextFrame(t, time.Second, FlagHeartbeat)
+		if beat.StreamID != 0 || len(beat.Payload) != 0 {
+			t.Fatalf("心跳帧应 streamID 0 且空: %+v", beat)
+		}
+	}
+}
+
+// TestClientIdleTimeout 断流：服务器静默，IdleTimeout 内无入站即判离线。
+func TestClientIdleTimeout(t *testing.T) {
+	key := []byte("idle-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 5 * time.Second, IdleTimeout: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_, err = readEvent(t, client, 2*time.Second)
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("静默服务器应判离线: %v", err)
+	}
+}
+
+// TestClientServerClose 断流：对端发送 WebSocket Close 应判离线。
+func TestClientServerClose(t *testing.T) {
+	key := []byte("close-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 5 * time.Second, IdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server.writeFrame(true, opClose, false, nil)
+	_, err = readEvent(t, client, 2*time.Second)
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("服务器关闭应判离线: %v", err)
+	}
+}
+
+// TestClientHandshakeRejected 握手失败：密钥不符被服务器拒绝。
+func TestClientHandshakeRejected(t *testing.T) {
+	server := startRelayServer(t, []byte("server-side-key"))
+	_, err := Dial(context.Background(), server.address(), "", []byte("device-key"),
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: time.Second})
+	if !errors.Is(err, ErrHandshake) {
+		t.Fatalf("错误密钥应握手失败: %v", err)
+	}
+}
+
+// TestClientCloseResetsAllStreams 关闭链路后全部流按契约标记 RESET。
+func TestClientCloseResetsAllStreams(t *testing.T) {
+	key := []byte("reset-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := client.Open()
+	second, _ := client.Open()
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint32{first, second} {
+		if state, ok := client.State(id); !ok || state != StreamReset {
+			t.Fatalf("关闭后流 %d 应 reset: %v %v", id, state, ok)
+		}
+	}
+}
+
+// TestClientPingPong 服务器 Ping 应自动 Pong。
+func TestClientPingPong(t *testing.T) {
+	key := []byte("ping-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	go client.Read() // 自动 Pong 发生在读循环内，保持一个活跃读取者
+	server.writeFrame(true, opPing, false, []byte("hb"))
+	select {
+	case payload := <-server.pongs:
+		if string(payload) != "hb" {
+			t.Fatalf("Pong 载荷不符: %q", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("未收到自动 Pong")
+	}
+}
+
+// TestClientRejectsMaskedServerFrame 协议违规：掩码的服务器帧被拒绝。
+func TestClientRejectsMaskedServerFrame(t *testing.T) {
+	key := []byte("mask-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server.writeFrame(true, opBinary, true, []byte("sneaky"))
+	_, err = readEvent(t, client, 2*time.Second)
+	if !errors.Is(err, errMaskedServerFrame) {
+		t.Fatalf("应拒绝掩码服务器帧: %v", err)
+	}
+}
+
+// TestClientResetStream 本端复位：发送 RESET 并转状态。
+func TestClientResetStream(t *testing.T) {
+	key := []byte("reset-stream-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	id, _ := client.Open()
+	server.nextFrame(t, 500*time.Millisecond, FlagOpen)
+	server.send(Frame{StreamID: id, Flags: FlagAck})
+	expectEvent(t, client, 500*time.Millisecond, EventAck)
+
+	if err := client.ResetStream(id); err != nil {
+		t.Fatal(err)
+	}
+	if reset := server.nextFrame(t, 500*time.Millisecond, FlagReset); reset.StreamID != id {
+		t.Fatalf("服务器应收到 RESET: %+v", reset)
+	}
+	if state, _ := client.State(id); state != StreamReset {
+		t.Fatalf("复位后应 reset: %v", state)
+	}
+	if err := client.Send(id, []byte("x")); err == nil {
+		t.Fatal("复位后的流不可写")
+	}
+}

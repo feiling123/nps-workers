@@ -1,0 +1,1 @@
+只新增 macos/AdminSnapshot.swift。用 Foundation 编写简单的 struct AdminSnapshot: Decodable，字段 now_ms:Int64、devices:[Device]，嵌套 Device 和 Sides，字段名和类型直接使用看板 snake_case，时间为 Int64。提供 static func parse(_ data: Data) throws -> AdminSnapshot 严格校验字段和值，杜绝额外字段，时间 now_ms、created_ms 正数，created_ms 和 last_seen_ms 不晚于 now_ms，在线时 last_seen_ms 必须为正。不可打印原文。仅实现此解析模型，100 行以内，立即编辑。

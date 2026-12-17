@@ -1,0 +1,1 @@
+仅新增 npc/inventory/main.go 与 main_test.go。独立 Go 离线清单签名工具，无网络，只用标准库。inventory init KEYFILE 使用安全随机 Ed25519 本地生成，私钥仅写新文件(0600)不可覆盖，stdout 只打印完整指纹一行。inventory export KEYFILE 读本地私钥，stdout 仅一行签名清单 JSON。拒绝链接和不安全权限，错误不泄露密钥。支持 macOS 和 Linux，Windows 无法验证权限时明确拒绝。测试覆盖签名、ID、一致性、失败和不可覆盖，GOPROXY=off，自己的 GOCACHE。不得改原 report。

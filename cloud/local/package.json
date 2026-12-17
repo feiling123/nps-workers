@@ -1,0 +1,9 @@
+{
+  "name": "inventory-local-check",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "esbuild": "0.27.7",
+    "miniflare": "4.20260730.0"
+  }
+}

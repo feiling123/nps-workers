@@ -1,0 +1,1 @@
+仅新增 scripts/release-inventory.py 和 cloud/tests/test_release_inventory.py。Python 标准库，读取现有 cloud 下三个包的 package-lock.json，不读 node_modules，按包路径名称版本许可证做本地第三方依赖清单，输出 Markdown 到 stdout。标缺失许可证、缺失完整性值、非标准来源等需要人工复核的条目，禁止回显地址或令牌。用合成用例自测。不要做网络请求或法律结论。

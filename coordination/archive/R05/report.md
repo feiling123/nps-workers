@@ -1,0 +1,1 @@
+只修改 npc/report/main.go 和 main_test.go。保持原离线行为，新增唯一参数 --local-sample，用户手动运行前台采集固定 4 次，每秒一次，首条立即；同一进程随机生成一次本次 ID，沿用 report 向 stdout 每次输出一条原四字段 JSON，写失败立即停。结束退出，不读取命令、不联网、不持久化。用注入时钟和 sleep 做快速单测。在自己 build/pi/report 下设 GOCACHE，GOPROXY=off 执行 go test ./npc/report。

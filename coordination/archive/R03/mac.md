@@ -1,0 +1,1 @@
+仅新增 macos/tests/BatchTests.swift，独立 @main 测试程序，命令行接收输入、输出文件两个路径。严格核验本轮契约和跨文件字段一致，使用现有 StatusSnapshot.parse 及 R02 比较逻辑验证 30 对的双方顺序，检查不同 ID 不可比较。坏输入非零退出并给简短错误，不崩溃。只编译本文件与 macos/StatusSnapshot.swift，产物及自造临时正反例放 build/pi/mac。无须等待其他角色。不要改产品代码。

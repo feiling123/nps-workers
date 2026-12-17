@@ -1,0 +1,1 @@
+只改 npc/report/main_test.go 和 npc/README.md。为当前离线单次报告补合同测试，核对输出字段白名单、缺省标识、用户指定标识的格式、时间精度和输出失败处理。不要新增采集字段、网络、注册、常驻逻辑或修改程序。若发现实现问题写到报告。运行 GOCACHE="$PWD/build/pi/report/cache" GOPROXY=off go test -count=1 ./npc/report。

@@ -1,0 +1,1 @@
+只新增 npc/inventory/README.md，中文写出 macOS arm64、amd64、Linux arm64、amd64 离线清单工具的选择、校验、初始化与再次导出、密钥权限、私钥丢失后重新登记、回退和故障排查。Agent 使用本机资料 → 导出离线清单工具，导出名 inventory-darwin-arm64 等，用户在设备笔记窗口导入签名清单并核对独立指纹。不能宣称正式签名或跨平台已实测。只核对你写的 main.go 和 usage，不运行命令测试。精简至80行以内。

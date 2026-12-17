@@ -1,0 +1,1 @@
+仅改 macos/StatusView.swift、macos/StatusSnapshot.swift、macos/tests/SnapshotTests.swift。在既有只读窗口增加“对比另一份报告”，用户手动选第二份本地 JSON。沿用原有校验和大小限制。仅同一设备可比较，给出较新、相同、较旧、同时间内容冲突及平台/架构变化。失败不得把旧结果误报为本次结果。关闭清空两份数据，不持久化，不推断在线状态。保留 checkUI() 和首次导入行为。补充纯函数测试，并在 checkUI 加对比显示与清除检查。执行 make snapshot-check 和 swiftc 类型检查，不自行运行应用。报告写明新增测试数。

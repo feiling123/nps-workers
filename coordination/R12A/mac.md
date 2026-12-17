@@ -1,0 +1,1 @@
+只读写 macos/build.sh，修复第19行 here-doc，严格校验 RELAY_HOST 只接受 DNS 主机名或 IPv4、localhost、::1，RELAY_PORT 1..65535 十进制，RELAY_TLS true/false 且非回环禁止 false；防止将非法内容插入 Swift，验证失败前不写文件。保留默认127.0.0.1:443、现有功能和签名。新增编译输入 macos/Presence.swift macos/PresenceFilter.swift macos/PresenceWindow.swift，其他人实现窗口。禁止加入凭证。尽量简洁、兼容 macOS sh。 

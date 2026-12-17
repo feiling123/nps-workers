@@ -1,0 +1,1 @@
+只新增 cloud/relay/admin-input.mjs 和 cloud/relay/admin-input.test.mjs。导出纯函数 export function deviceName(body)，仅对象恰有 name 一个自有字段，须字符串，原文无控制字符，trim 后 1..64 Unicode 标量，否则返回 null。成功返回清理后的字符串。用 node:test 写边界测试。无其他职责，两文件合计不超过60行，立即编辑。

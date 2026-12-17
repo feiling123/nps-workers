@@ -1,0 +1,1 @@
+只新增 macos/tests/AdminSnapshotTests.swift。简洁编写 @main 独立 Swift 测试，使用看板里的 JSON 造样本，调用 try AdminSnapshot.parse(Data(...))，返回值使用 .devices[0].record_id 和 .devices[0].device_id。覆盖合法与空列表、轮换保留 record_id、重复 ID、额外字段、错误在线值、无效时间、31台拒绝。只写测试不要改解析器，80 行以内。立即编辑。

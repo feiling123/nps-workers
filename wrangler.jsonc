@@ -1,0 +1,29 @@
+// Deploy Button 配置（仓库根目录）。
+// 代码推送到 GitHub 后，访问
+//   https://deploy.workers.cloudflare.com/?url=https://github.com/<你的用户名>/<仓库名>
+// 即可一键部署 nps 中继 Worker，无需本机安装任何工具。
+// 部署内容：cloud/relay 的 relay-v1 中继（Durable Object 双端转发、
+// HMAC 挑战应答、心跳保活与空闲拆房）。
+// 默认页面定制（二选一，推送前修改或部署后在 Dashboard → Settings →
+// Variables 调整）：
+//   vars.PAGE_HTML   —— 根路径返回指定 HTML 内容
+//   vars.PAGE_TARGET —— 默认页面转发到指定域名，剔除身份凭证头，详见 README
+{
+  "name": "nps-relay",
+  "main": "cloud/relay/index.mjs",
+  "compatibility_date": "2025-10-01",
+  "durable_objects": {
+    "bindings": [
+      { "name": "RELAY", "class_name": "RelayRoom" },
+      { "name": "INDEX", "class_name": "DeviceIndex" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": [ "RelayRoom" ] },
+    { "tag": "v2", "new_sqlite_classes": [ "DeviceIndex" ] }
+  ],
+  "vars": {
+    "PAGE_HTML": "",
+    "PAGE_TARGET": ""
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "source": "0648e7fa298f42cbad1c428a69a6770cad6d9e302ef0f05139691fda5687637a",
+  "compiler": "go version go1.27.2 darwin/arm64",
+  "targets": [
+    {
+      "name": "inventory-darwin-arm64",
+      "sha256": "5b6afc64c82ae62dbe146aa588bfe647b5597baa6ff7c5ab352ddd0d29c39ecc"
+    },
+    {
+      "name": "inventory-darwin-amd64",
+      "sha256": "42a987b407c06ad0ffb551488f71490a307a2876e0cbb366e6926dd4b13190e5"
+    },
+    {
+      "name": "inventory-linux-arm64",
+      "sha256": "051f79803b20f1571a14cbbb121e11fe0c3f20c2197757edb5d612ee8e53bbf2"
+    },
+    {
+      "name": "inventory-linux-amd64",
+      "sha256": "ca90987db5e0587f07c3e9d56d9a1afeaf54ec379cd617f0a219cefebe90cb05"
+    }
+  ]
+}

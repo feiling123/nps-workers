@@ -1,0 +1,1 @@
+仅改 cloud/worker/index.ts、cloud/worker/test/worker.test.mjs。对 /v1/audit、/v1/summary 按现有 SQL 和迁移定义逐行白名单投影，额外字段不外泄。非法枚举、非法操作与结果组合、无效时间、负数或非安全整数计数、重复状态等返回统一的 503 data_unavailable，不返回部分数据。保留合法空结果、现有鉴权和 /v1/inventory 的 404 约定。补正常、损坏、额外字段和未授权的回归测试。执行 make worker-check。不新增接口或写库。

@@ -1,0 +1,1 @@
+只新增 macos/ProxySession.swift、macos/ProxyLoopback.swift 及 macos/tests/ 下对应测试。按 docs/proxy-relay-plan.md M2：ProxySession 复用 ProxyHandshake 驱动 SOCKS5/HTTP CONNECT 握手状态机（协议识别、连发切分、失败应答后终结）；ProxyLoopback 仅监听 127.0.0.1，握手后把数据双向转发到假后端（回环 TCP），隧道后端以工厂注入、留给 M5 换 relay 客户端。测试覆盖状态机纯逻辑与真实回环往返（SOCKS5 与 HTTP CONNECT 各一例、拒绝路径一例）。仅回环、无 UI、不持久化。测试日志放 build/pi/mac。

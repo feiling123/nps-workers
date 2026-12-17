@@ -1,0 +1,1 @@
+仅新增 cloud/tests/test_recovery_drill.py。用标准库 unittest 对现有 cloud/storage.py 和真实 SQLite 迁移执行独立本地回退演练。隔离临时库写虚构设备及摘要，备份、故意失败迁移、断言事务回滚、灾难后从备份恢复，核对数据和视图，损坏备份不得覆盖健康数据。只调用现有生产接口，写明未覆盖项，不运行云命令。运行 python3 -B -m unittest cloud.tests.test_recovery_drill。

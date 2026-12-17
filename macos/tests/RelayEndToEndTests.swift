@@ -1,0 +1,124 @@
+import Foundation
+import Darwin
+
+/// M5/M6 端到端测试：全链路
+/// 客户端 → LoopbackProxy(SOCKS5/HTTP) → RelayClient(WS/WSS) → 中继
+/// （本地 Miniflare 或真实 Cloudflare）→ npc relaydemo(Go) → 回环 echo
+/// 假后端，再原路返回。编译需要本文件、ProxyLoopback/ProxySession/
+/// ProxyHandshake/RelayClient/RelaySocket。
+/// 参数：<host> <port> <tls:0|1> <echoPort> <keyHex> <deviceID>。仅本机回环
+/// 与显式指定的中继域名，不访问其他网络。
+@main
+struct RelayEndToEndTests {
+    /// 指定端口的回环 echo 服务器（假后端）。
+    final class EchoServer {
+        private var listenFD: Int32
+
+        init(port: UInt16) throws {
+            listenFD = socket(AF_INET, SOCK_STREAM, 0)
+            guard listenFD >= 0 else { throw CocoaError(.fileReadUnknown) }
+            var value: Int32 = 1
+            setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &value, socklen_t(MemoryLayout<Int32>.size))
+            var address = sockaddr_in()
+            address.sin_family = sa_family_t(AF_INET)
+            address.sin_port = port.bigEndian
+            address.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let bound = withUnsafePointer(to: &address) { pointer in
+                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0, listen(listenFD, 16) == 0 else {
+                Darwin.close(listenFD)
+                throw CocoaError(.fileReadUnknown)
+            }
+            DispatchQueue.global().async { [weak self] in
+                guard let self else { return }
+                while self.listenFD >= 0 {
+                    let clientFD = accept(self.listenFD, nil, nil)
+                    guard clientFD >= 0 else { return }
+                    DispatchQueue.global().async {
+                        let connection = TCPConnection(fd: clientFD)
+                        while let chunk = connection.read(max: 64 * 1024) { connection.write(chunk) }
+                        connection.close()
+                    }
+                }
+            }
+        }
+    }
+
+    static func main() {
+        let arguments = CommandLine.arguments
+        guard arguments.count == 7,
+              let port = UInt16(arguments[2]),
+              let tlsFlag = Int(arguments[3]), tlsFlag == 0 || tlsFlag == 1,
+              let echoPort = UInt16(arguments[4]) else {
+            print("用法：relay-e2e <host> <port> <tls:0|1> <echoPort> <keyHex> <deviceID>")
+            exit(2)
+        }
+        let host = arguments[1]
+        let tls = tlsFlag == 1
+        let keyHex = arguments[5]
+        let deviceID = arguments[6]
+        var key = Data()
+        guard keyHex.count == 64 else { print("FAIL: 密钥应为 64 位十六进制"); exit(1) }
+        var index = keyHex.startIndex
+        while index < keyHex.endIndex {
+            let byte = keyHex[index...].prefix(2)
+            guard let value = UInt8(byte, radix: 16) else { print("FAIL: 密钥非法"); exit(1) }
+            key.append(value)
+            index = keyHex.index(index, offsetBy: 2)
+        }
+
+        var passed = 0
+        var failed = 0
+        func check(_ label: String, _ condition: @autoclosure () -> Bool) {
+            if condition() { passed += 1 } else { failed += 1; print("FAIL: \(label)") }
+        }
+
+        do {
+            let echo = try EchoServer(port: echoPort)
+            let relay = try RelayClient(host: host, port: port, tls: tls,
+                                         deviceID: deviceID, key: key)
+            check("中继握手通过", relay.device == deviceID)
+            let proxy = try LoopbackProxy(backend: { _ in relay.openStream() })
+
+            // SOCKS5：握手、建流、数据往返。
+            let socksClient = try TCPConnection(port: proxy.port)
+            socksClient.write(Data([0x05, 0x01, 0x00]))
+            check("SOCKS5 方法应答", socksClient.read(max: 16) == Data([0x05, 0x00]))
+            socksClient.write(Data([0x05, 0x01, 0x00, 0x01, 10, 0, 0, 1, 0x00, 0x50]))
+            check("SOCKS5 建流应答", socksClient.read(max: 16)
+                  == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+            socksClient.write(Data("ping-through-relay".utf8))
+            check("SOCKS5 全链路回环", socksClient.read(max: 4096) == Data("ping-through-relay".utf8))
+            socksClient.close()
+
+            // HTTP CONNECT：建流与大块数据（跨多个 relay 帧）往返。
+            let httpClient = try TCPConnection(port: proxy.port)
+            httpClient.write(Data("CONNECT internal.example:443 HTTP/1.1\r\n\r\n".utf8))
+            check("HTTP 建立应答", httpClient.read(max: 128) == ProxyHandshake.httpSuccessReply())
+            var payload = Data()
+            for index in 0..<150_000 { payload.append(UInt8(index % 251)) }
+            httpClient.write(payload)
+            var received = Data()
+            let deadline = Date().addingTimeInterval(20)
+            while received.count < payload.count, Date() < deadline {
+                if let chunk = httpClient.read(max: 128 * 1024) { received += chunk }
+                else { break }
+            }
+            check("HTTP 150KB 跨帧回环", received == payload)
+            httpClient.close()
+
+            _ = echo
+            proxy.stop()
+            relay.close()
+        } catch {
+            failed += 1
+            print("FAIL: 端到端链路失败：\(error)")
+        }
+
+        if failed > 0 { exit(1) }
+        print("PASS: relay end to end through miniflare and npc (\(passed) checks)")
+    }
+}

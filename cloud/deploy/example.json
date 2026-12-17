@@ -1,0 +1,8 @@
+{
+  "workerName": "inventory-readonly-test",
+  "databaseId": "11111111-2222-4333-8444-555555555555",
+  "adminHost": "inventory.example.invalid",
+  "issuer": "https://demo-team.cloudflareaccess.com",
+  "audience": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "ownerSub": "replace-with-owner-subject"
+}

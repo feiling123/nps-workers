@@ -1,0 +1,1 @@
+只新增 cloud/relay/audit.mjs 和 cloud/relay/audit.test.mjs。导出纯函数 auditWindow(events, now) 返回过滤过期后的新数组，保留输入已有时间降序（同毫秒可重复），最多前50个。输入不合法请 throw Error，严格校验看板事件键和值，任何多余字段甚至过期行也拒绝；不修改输入。用 node:test 补边界、字段和坏行测试。不要引入依赖，代码精简。持久化由协调者完成。

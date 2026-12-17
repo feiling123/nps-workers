@@ -1,0 +1,1 @@
+只改 macos/StatusSnapshot.swift、macos/StatusView.swift 和 macos/tests/SnapshotTests.swift。检查无效快照、字段类型不符、时间顺序和格式错误，补充精确中文提示及测试。确保旧数据显示清除，保持只读导入，明确在线状态未知。不要改 Main.swift 和共享构建。用 make snapshot-check 测试，必要时单独 swiftc 类型检查，不运行应用或打包。

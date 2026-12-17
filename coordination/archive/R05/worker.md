@@ -1,0 +1,1 @@
+只新增 cloud/local/capture.mjs，导出 async function recordLocal(db, report, now)，只由本地父进程直接调用，绝不暴露为路由。按现有四字段严格验证，安全正整数时间不晚于 now。临时 D1 首次写 devices(active) 和 sync_summaries；后续仅同 ID 同平台同架构且 active 才接收更新。过时、重复、接收时间回退或停用不得写入，抛错。参考 cloud/local/check.mjs，用 D1 batch 与条件 SQL 保持一致。返回字符串 registered 或 updated。只做 node --check。不要执行任何联调。
