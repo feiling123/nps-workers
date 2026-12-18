@@ -89,8 +89,8 @@ cat <<INSTRUCTIONS
   1) 注册指纹：
      curl -X POST -H 'content-type: application/json' \
        -d '{"fingerprint":"$FINGERPRINT"}' "$URL/register/$DEVICE"
-  2) 在设备上运行 npc（示例，目标为本机回环时仅用于验证）：
-     ./npc-relay-demo -ws "wss://${HOST}${RELAY_PATH:-/relay}" -key "$KEY" -target "127.0.0.1:<服务端口>"
+  2) 在设备上运行 npc（无需指定后端目标，访问范围随设备网络而定）：
+     ./npc-relay-demo -ws "wss://${HOST}${RELAY_PATH:-/relay}" -key "$KEY"
   3) macOS 应用编译并启动代理（自定义前缀时改用 URL 注入）：
      RELAY_HOST="$HOST" sh macos/build.sh
      RELAY_ADMIN_URL="${URL}${ADMIN_PATH:-/admin}/" RELAY_WS_URL="wss://${HOST}${RELAY_PATH:-/relay}/" sh macos/build.sh

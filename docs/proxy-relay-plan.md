@@ -40,7 +40,10 @@ npc 侧跑 cloudflared 私网路由，Mac 侧 WARP 客户端。合规性最好�
 - **身份**：device_id = 设备密钥 SHA256 前 32 位小写十六进制（R09 约定）；注册后 D1 仅存凭证哈希；WSS 握手用 HMAC-SHA256 挑战应答，避免长期明文凭证上链路。
 - **通道**：每设备一条 npc→edge WSS；Mac 每设备一条 WSS；DO 按设备路由。
 - **分帧**（二进制）：`[streamID u32][flags u8][length u16][payload ≤ 64 KiB]`；控制帧 OPEN/CLOSE/RESET/ACK；心跳帧独立。
-- **Mac 入口**：127.0.0.1 SOCKS5（无鉴权，仅本机回环）与 HTTP CONNECT，解析为流；目标解析核心即 M1 的 `ProxyHandshake`。
+- **OPEN 载荷**：UTF-8 文本 `host:port`，即本流目标。host 为 IPv4 点分十进制、DNS 主机名（`[A-Za-z0-9.-]{1,253}`，Mac 端归一小写）或带方括号的 IPv6（如 `[2001:db8::1]`，无括号时 Mac 端编码前补齐）；port 为 1–65535 十进制。载荷为空或解析失败视为非法，npc 回 RESET。中继对载荷透明转发；mac 发起 OPEN、npc 发起 OPEN 被拒绝的语义不变。
+- **按流拨号**：npc 移除 `-target` 固定后端参数，收到 OPEN 后按载荷 `net.DialTimeout("tcp", target, 5s)` 拨号，成功回 ACK、失败回 RESET。默认访问范围为 npc 本机可达的任意网络（R06：访问范围随 NPC 实际可达性），npc 不做目标白名单，Mac 入口仍仅 127.0.0.1 本机回环。
+- **Mac 入口**：127.0.0.1 SOCKS5（无鉴权，仅本机回环）与 HTTP CONNECT，解析为流；目标解析核心即 M1 的 `ProxyHandshake`，SOCKS5 ATYP 0x01/0x03/0x04 与 HTTP CONNECT authority 统一归一为 OPEN 载荷格式（载荷理论上限 64 KiB，实际不可能超限，超限不发流）。
+- **兼容**：OPEN 载荷为 relay-v1 语义升级，帧结构不变；旧 npc（-target 版）忽略载荷拨固定目标，三端必须同步升级；撤销、心跳、拆房语义不变。
 - **语义**：设备离线/撤销 → 全部流 RESET；代理停止 → 本地监听关闭；不写任何业务内容到 D1（仅计量计数）。
 
 ## 5. 分阶段计划（建议 R11+ 卡片，由协调者派发）

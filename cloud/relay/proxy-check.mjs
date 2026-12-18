@@ -51,7 +51,7 @@ try {
   const echoPort = String(server.address().port);
   await new Promise(resolve => server.close(resolve));
   npc = spawn('build/proxy-npc', ['-ws','ws://127.0.0.1:' + port + '/tunnel/',
-    '-key', device.key, '-target', '127.0.0.1:' + echoPort], {stdio:['ignore','pipe','inherit'], timeout:60000});
+    '-key', device.key], {stdio:['ignore','pipe','inherit'], timeout:60000});
   const npcExit = once(npc, 'exit');
   await waitForSides(true, false);
   for (const name of ['cancel','refused']) {

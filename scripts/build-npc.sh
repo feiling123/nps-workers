@@ -4,7 +4,7 @@
 #   平台：darwin-arm64 darwin-amd64 linux-amd64 linux-arm64
 #         windows-amd64 windows-arm64
 # 产物：build/npc/<平台>/npc[.exe]——-ws/-key 已注入可免传，静默连接；
-#   -target 必填（无默认值）。
+#   流目标由对端 OPEN 载荷提供（R12G 起无 -target 参数）。
 # 示例：
 #   sh scripts/build-npc.sh windows-amd64 wss://nps-relay.xxx.workers.dev <key>
 set -eu
@@ -35,4 +35,4 @@ CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
   -o "$OUT/npc$EXT" ./npc/relaydemo
 
 echo "已生成 $OUT/npc${EXT}（${GOOS}/${GOARCH}，-ws/-key 已注入，静默连接 ${URL}）"
-echo "运行示例：./npc${EXT} -target 127.0.0.1:8080（-target 必填，无默认值）"
+echo "运行示例：./npc${EXT}（流目标随 OPEN 载荷提供）"

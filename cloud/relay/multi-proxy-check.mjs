@@ -68,7 +68,7 @@ try {
     await withTimeout(once(backend, 'listening'), 5000, 'backend ' + letters[index]);
     backends.push(backend);
     npcs.push(spawn('build/proxy-npc', ['-ws','ws://127.0.0.1:' + port + '/tunnel/',
-      '-key', device.key, '-target', '127.0.0.1:' + backend.address().port],
+      '-key', device.key],
       {stdio:['ignore','pipe','inherit'], timeout:120000}));
     exits.push(once(npcs[index], 'exit'));
   }
@@ -79,7 +79,8 @@ try {
     if (!ready) await delay(50);
   }
   assert.ok(ready, 'three NPCs ready');
-  client = spawn('build/multi-proxy-tests', [port, ...(examplePorts ? ['--example-ports'] : [])],
+  client = spawn('build/multi-proxy-tests', [port, ...backends.map(b => String(b.address().port)),
+    ...(examplePorts ? ['--example-ports'] : [])],
     {stdio:['pipe','pipe','inherit'], timeout:90000});
   const clientExit = once(client, 'exit');
   client.stdin.end(JSON.stringify(devices.map(device => device.key)) + '\n');

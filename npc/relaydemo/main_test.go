@@ -23,7 +23,7 @@ func TestSlowFixedServiceIsolated(t *testing.T) {
 	client := make(testStreams, 2)
 	local, peer := net.Pipe()
 	defer peer.Close()
-	group := &localStreams{client: client, dial: func(ctx context.Context) (net.Conn, error) {
+	group := &localStreams{client: client, dial: func(ctx context.Context, _ string) (net.Conn, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 			<-ctx.Done()
@@ -33,13 +33,13 @@ func TestSlowFixedServiceIsolated(t *testing.T) {
 		return local, nil
 	}}
 	defer group.stop()
-	group.handle(relay.Event{Kind: relay.EventOpen, StreamID: 1})
+	group.handle(relay.Event{Kind: relay.EventOpen, StreamID: 1, Target: "127.0.0.1:9091"})
 	select {
 	case <-started:
 	case <-time.After(time.Second):
 		t.Fatal("first dial not started")
 	}
-	group.handle(relay.Event{Kind: relay.EventOpen, StreamID: 2})
+	group.handle(relay.Event{Kind: relay.EventOpen, StreamID: 2, Target: "127.0.0.1:9092"})
 	select {
 	case id := <-client:
 		if id != 2 {

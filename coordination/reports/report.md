@@ -1,8 +1,8 @@
-批次 R12F / report
+批次 R12G / report
 状态 DONE
-改动 npc/relay/ws.go（resolveAddress 四返回值+URL 路径解析、IPv6 双括号修复）、ws_test.go 契约用例、scripts/cloud-e2e.sh 第二参数、RelayEndToEndTests relayPath 参数与路径探针、文档（Pi 交付；协调者修 ws_tls_test 旧用例、删重名测试、RelayPathProbe 两处指针/init 编译错）
-结果 npc 接受 wss/https/ws/http/裸 host:port 五形态，路径尾斜杠归一；URL 带路径时请求 = base+/<device>/<side>
-测试 go test -race ./npc/... 全绿；本地三进程隧道 E2E（ws://127.0.0.1:port/tunnel/ + 旧 /relay 404）通过；cloud-e2e 带路径参数构建过、DNS 失败按预期；六平台以 /api/ URL 重编全过并刷新产物表
-边界 裸 host:port 带路径未定义（按契约拒绝于拨号层）；真实设备运行未测
+改动 npc/relay/client.go（Event.Target）、npc/relaydemo/main.go（移除 -target，按流拨号 5s 超时、非法目标 RESET）、client_test.go、scripts/cloud-e2e.sh、device-selfcheck.sh、build-npc.sh、docs/npc-build.md、README（Pi 交付；协调者修 main_test dial 签名/事件补 Target、gofmt、proxy-check/multi-* 脚本去 -target）
+结果 npc 无 -target，访问范围为其可达网络；五形态 URL+按流目标六平台全过（表已刷新 R12G 哈希）
+测试 go test -race ./npc/... 全绿；device-selfcheck 用法 2/失败 1/存活 0；六平台编译 0 错
+边界 真实设备、真实 DNS 目标解析未测
 阻塞 无
-日志 build/pi/report/、build/pi/R12F/
+日志 build/pi/report、build/pi/R12G

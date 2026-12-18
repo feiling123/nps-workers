@@ -65,8 +65,8 @@ if [ "$HTTP_CODE" = "403" ]; then
 fi
 [ "$HTTP_CODE" = "204" ] || { echo "注册失败 http=${HTTP_CODE}（部署地址是否正确？）"; exit 1; }
 
-echo "2/3 本地 npc 以 wss 接入（中继路径 ${RELAY_PATH}）…"
-"$LOGDIR/npc-relay-demo" -ws "wss://${HOST}${RELAY_PATH}" -key "$KEY" -target "127.0.0.1:${ECHO_PORT}" > "$LOGDIR/npc-cloud.log" 2>&1 &
+echo "2/3 本地 npc 以 wss 接入（中继路径 ${RELAY_PATH}，流目标由 macOS 端 OPEN 载荷提供）…"
+"$LOGDIR/npc-relay-demo" -ws "wss://${HOST}${RELAY_PATH}" -key "$KEY" > "$LOGDIR/npc-cloud.log" 2>&1 &
 NPC_PID=$!
 for _ in $(seq 1 100); do
     grep -q "^ready$" "$LOGDIR/npc-cloud.log" 2>/dev/null && break

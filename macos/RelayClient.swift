@@ -79,7 +79,8 @@ enum RelayFrame {
 /// wss），完成 RFC6455 升级与 JSON 挑战应答（HMAC-SHA256 以 SHA256(设备密钥)
 /// 全 32 字节为钥，即注册指纹），随后按帧收发并维护虚拟流。WS 请求路径为
 /// <path>/<device_id>/mac：path 默认 /relay，由 build.sh 经 RELAY_WS_URL 编译期注入。
-/// 心跳 5 秒；不持久化。
+/// R12G：OPEN 帧载荷携带 `host:port` 目标（openStream(target:)），由 NPC
+/// 按流拨号，不再依赖固定 -target。心跳 5 秒；不持久化。
 final class RelayClient {
     private static let debugEnabled = ProcessInfo.processInfo.environment["RELAY_DEBUG"] == "1"
     private static func debug(_ message: String) {
@@ -157,8 +158,24 @@ final class RelayClient {
         if disconnected { handler() }
     }
 
-    /// NPC 成功连接固定后端后才会确认。RESET、断线或超时均返回失败。
-    func openStream() -> RelayStream? {
+    /// R12G：OPEN 载荷目标编码 `host:port`（UTF-8）。host 含“:”（IPv6）
+    /// 且未带方括号时补上方括号；DNS 主机名与 IPv6 十六进制归一小写；
+    /// host 为空或编码后载荷为空视为非法，返回 nil。
+    static func openPayload(for target: ProxyHandshake.Target) -> Data? {
+        switch target {
+        case .tcp(let rawHost, let port):
+            guard !rawHost.isEmpty else { return nil }
+            let host = (rawHost.contains(":") && !rawHost.hasPrefix("["))
+                ? "[\(rawHost)]" : rawHost
+            let payload = Data("\(host.lowercased()):\(port)".utf8)
+            return payload.isEmpty ? nil : payload
+        }
+    }
+
+    /// R12G：按目标开流。OPEN 帧载荷携带 `host:port`，由 NPC 按流拨号；
+    /// NPC 连接目标成功后才会确认（ACK），RESET、断线或超时均返回失败。
+    func openStream(target: ProxyHandshake.Target) -> RelayStream? {
+        guard let payload = Self.openPayload(for: target) else { return nil }
         streamsLock.lock()
         guard nextStreamID != 0 else { streamsLock.unlock(); return nil }
         let streamID = nextStreamID
@@ -166,7 +183,7 @@ final class RelayClient {
         let stream = RelayStream(client: self, streamID: streamID)
         streams[streamID] = stream
         streamsLock.unlock()
-        guard sendFrame(streamID: streamID, flags: RelayFrame.flagOpen, payload: Data()),
+        guard sendFrame(streamID: streamID, flags: RelayFrame.flagOpen, payload: payload),
               stream.waitForAck() else {
             stream.close()
             return nil

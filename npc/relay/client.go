@@ -47,11 +47,14 @@ const (
 	EventHeartbeat
 )
 
-// Event 是一次入站事件；Data 仅在 EventData 时有效。
+// Event 是一次入站事件；Data 仅在 EventData 时有效；Target 仅在
+// EventOpen 时有值（OPEN 载荷原文 host:port，空载荷为空串，由调用方
+// 决定如何处理）。
 type Event struct {
 	Kind     EventKind
 	StreamID uint32
 	Data     []byte
+	Target   string
 }
 
 const handshakeTimeout = 5 * time.Second
@@ -224,7 +227,7 @@ func (c *Client) ResetStream(id uint32) error {
 }
 
 // Accept 手动确认模式下接受对端发起的流：发送 ACK 并转入 active
-// （R13A 契约：固定后端连接成功后才回 ACK）。自动模式下对端流已在
+// （R13A 契约：流目标连接成功后才回 ACK）。自动模式下对端流已在
 // Read 中自动确认，调用将返回错误。
 func (c *Client) Accept(id uint32) error {
 	c.mu.Lock()
@@ -239,14 +242,21 @@ func (c *Client) Accept(id uint32) error {
 }
 
 // acceptOpen 按模式登记对端发起的流（要求已持有 c.mu）：自动模式登记
-// active 并立即回 ACK；手动模式登记 pending 仅上报事件。
-func (c *Client) acceptOpen(id uint32) (Event, error) {
+// active 并立即回 ACK；手动模式登记 pending 仅上报事件。两种模式都把
+// OPEN 载荷原文（host:port）放入 Event.Target，空载荷为空串。
+func (c *Client) acceptOpen(id uint32, payload []byte) (Event, error) {
+	var event Event
+	var err error
 	if c.cfg.ManualAck {
-		return c.table.applyOpenManual(id)
+		event, err = c.table.applyOpenManual(id)
+	} else {
+		event, err = c.table.applyOpen(id)
+		if err == nil {
+			err = c.writeFrameLocked(Frame{StreamID: id, Flags: FlagAck})
+		}
 	}
-	event, err := c.table.applyOpen(id)
 	if err == nil {
-		err = c.writeFrameLocked(Frame{StreamID: id, Flags: FlagAck})
+		event.Target = string(payload)
 	}
 	return event, err
 }
@@ -312,7 +322,7 @@ func (c *Client) readOne() (Event, error) {
 	case FlagAck:
 		return c.table.applyAck(frame.StreamID)
 	case FlagOpen:
-		return c.acceptOpen(frame.StreamID)
+		return c.acceptOpen(frame.StreamID, frame.Payload)
 	case FlagData:
 		return c.table.applyData(frame.StreamID, frame.Payload)
 	case FlagClose:

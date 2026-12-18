@@ -706,3 +706,33 @@ func TestStreamTableTerminalHistory(t *testing.T) {
 		t.Fatalf("表大小应为 10+%d，实际 %d", maxTerminalRecords, len(table.entries))
 	}
 }
+
+// TestClientOpenTarget EventOpen.Target 携带 OPEN 载荷原文（IPv4、域名、
+// 带括号 IPv6、空载荷），其余事件 Target 为空。
+func TestClientOpenTarget(t *testing.T) {
+	key := []byte("open-target-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 3 * time.Second, ManualAck: true})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	for i, target := range []string{"127.0.0.1:8080", "api.example.com:443", "[2001:db8::1]:443", ""} {
+		id := uint32(20 + i)
+		server.send(Frame{StreamID: id, Flags: FlagOpen, Payload: []byte(target)})
+		event := expectEvent(t, client, 500*time.Millisecond, EventOpen)
+		if event.StreamID != id || event.Target != target {
+			t.Fatalf("流 %d 应携带目标 %q，实际 %q", id, target, event.Target)
+		}
+	}
+	// 确认第一条流后，非 OPEN 事件 Target 为空。
+	if err := client.Accept(20); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	server.send(Frame{StreamID: 20, Flags: FlagData, Payload: []byte("payload")})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventData); event.Target != "" {
+		t.Fatalf("非 OPEN 事件 Target 应为空: %q", event.Target)
+	}
+}

@@ -936,6 +936,47 @@ test('prefix boundaries do not absorb neighboring paths', async () => {
   } finally { await mf.dispose(); }
 });
 
+test('OPEN payload travels byte for byte and a legacy empty OPEN passes', async () => {
+  const mf = makeRelay();
+  try {
+    const material = await syntheticDevice();
+    const {npc, mac} = await pair(mf, material);
+    const bytes = text => new TextEncoder().encode(text);
+    // Both host forms reach the npc unchanged: dotted IPv4 and bracketed IPv6.
+    for (const [streamID, target] of [[21, '127.0.0.1:9090'], [22, '[::1]:443']]) {
+      mac.send(encodeFrame(streamID, FLAGS.OPEN, bytes(target)));
+      const opened = await nextFrame(npc, true);
+      assert.equal(opened.flags, FLAGS.OPEN);
+      assert.equal(opened.streamID, streamID);
+      assert.deepEqual(opened.payload, bytes(target));
+      assert.equal(new TextDecoder().decode(opened.payload), target);
+    }
+    // A legacy OPEN without a payload keeps flowing through.
+    mac.send(encodeFrame(23, FLAGS.OPEN));
+    const legacy = await nextFrame(npc, true);
+    assert.equal(legacy.flags, FLAGS.OPEN);
+    assert.equal(legacy.streamID, 23);
+    assert.equal(legacy.payload.length, 0);
+    // DATA, CLOSE and RESET payloads pass through unchanged in both directions.
+    const target = bytes('host.example:443');
+    mac.send(encodeFrame(21, FLAGS.DATA, target));
+    const data = await nextFrame(npc, true);
+    assert.equal(data.flags, FLAGS.DATA);
+    assert.deepEqual(data.payload, target);
+    mac.send(encodeFrame(21, FLAGS.CLOSE, target));
+    const closed = await nextFrame(npc, true);
+    assert.equal(closed.flags, FLAGS.CLOSE);
+    assert.deepEqual(closed.payload, target);
+    mac.send(encodeFrame(24, FLAGS.OPEN, target));
+    assert.equal((await nextFrame(npc, true)).flags, FLAGS.OPEN);
+    npc.send(encodeFrame(24, FLAGS.RESET, target));
+    const reset = await nextFrame(mac, true);
+    assert.equal(reset.flags, FLAGS.RESET);
+    assert.equal(reset.streamID, 24);
+    assert.deepEqual(reset.payload, target);
+  } finally { await mf.dispose(); }
+});
+
 // Two authorized macs may share one room with a single npc (R13C). The macs
 // handshake independently; stream numbers are per mac, remapped to unique
 // global ids toward the npc and restored to the local number on the way back.

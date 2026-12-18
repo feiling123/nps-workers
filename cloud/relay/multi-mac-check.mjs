@@ -35,10 +35,10 @@ try {
   echo.listen(0, '127.0.0.1');
   await once(echo, 'listening');
   const npc = launch('proxy-npc', ['-ws','ws://127.0.0.1:' + port + '/tunnel',
-    '-key',device.key,'-target','127.0.0.1:' + echo.address().port]);
+    '-key',device.key]);
   await npc.expect('ready');
   async function start(tag) {
-    const mac = launch('multi-proxy-tests',[port,'--client',tag]);
+    const mac = launch('multi-proxy-tests',[port,'--client',tag,String(echo.address().port)]);
     mac.send(device.key);
     await mac.expect('READY');
     return mac;

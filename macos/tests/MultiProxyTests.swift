@@ -20,15 +20,15 @@ struct MultiProxyTests {
         precondition(bytes == value, "Incorrect proxy response")
     }
 
-    static func connect(_ port: UInt16, socks: Bool = false) throws -> TCPConnection {
+    static func connect(_ port: UInt16, backend: UInt16, socks: Bool = false) throws -> TCPConnection {
         let connection = try TCPConnection(port: port)
         if socks {
             connection.write(Data([5, 1, 0]))
             receive(connection, Data([5, 0]))
-            connection.write(Data([5, 1, 0, 1, 127, 0, 0, 1, 0, 80]))
+            connection.write(Data([5, 1, 0, 1, 127, 0, 0, 1, UInt8(backend >> 8), UInt8(backend & 0xff)]))
             receive(connection, ProxyHandshake.socks5SuccessReply())
         } else {
-            connection.write(Data("CONNECT test.invalid:443 HTTP/1.1\r\n\r\n".utf8))
+            connection.write(Data("CONNECT 127.0.0.1:\(backend) HTTP/1.1\r\n\r\n".utf8))
             receive(connection, ProxyHandshake.httpSuccessReply())
         }
         return connection
@@ -40,7 +40,8 @@ struct MultiProxyTests {
     }
 
     // One client per process. Wait until both have authenticated before OPEN.
-    @MainActor static func runMac(_ tag: String, key: String) async throws {
+    // Args: <relayPort> --client <tag> <backendPort>；目标为真实回环后端。
+    @MainActor static func runMac(_ tag: String, key: String, backend: UInt16) async throws {
         let controller = ProxyController()
         controller.mode = .cloudflare
         controller.keyHex = key
@@ -49,7 +50,7 @@ struct MultiProxyTests {
         print("READY")
         fflush(stdout)
         precondition(readLine() == "OPEN")
-        let connection = try connect(controller.listenPort, socks: tag == "second")
+        let connection = try connect(controller.listenPort, backend: backend, socks: tag == "second")
         defer { controller.stop() }
         while let command = readLine() {
             switch command {
@@ -74,10 +75,15 @@ struct MultiProxyTests {
     }
 
     @MainActor static func main() async throws {
-        if CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "--client" {
-            try await runMac(CommandLine.arguments[3], key: readLine()!)
+        let arguments = CommandLine.arguments
+        if arguments.count == 5 && arguments[2] == "--client" {
+            guard let backend = UInt16(arguments[4]) else { fatalError("backend port") }
+            try await runMac(arguments[3], key: readLine()!, backend: backend)
             return
         }
+        guard arguments.count >= 5, let _ = UInt16(arguments[1]),
+              let backendA = UInt16(arguments[2]), let backendB = UInt16(arguments[3]),
+              let backendC = UInt16(arguments[4]) else { fatalError("usage: <relayPort> <backendA> <backendB> <backendC> [--example-ports]") }
         let keys = try JSONDecoder().decode([String].self, from: Data(readLine()!.utf8))
         let list = ProxyList()
         defer { list.close() }
@@ -104,9 +110,9 @@ struct MultiProxyTests {
             precondition(item.listenPort == item.requestedPort)
             print("PASS: \(item.name) 127.0.0.1:\(item.listenPort)")
         }
-        let a = try connect(items[0].listenPort)
-        let b = try connect(items[1].listenPort, socks: true)
-        let c = try connect(items[2].listenPort)
+        let a = try connect(items[0].listenPort, backend: backendA)
+        let b = try connect(items[1].listenPort, backend: backendB, socks: true)
+        let c = try connect(items[2].listenPort, backend: backendC)
         ping([(a,"A"), (b,"B"), (c,"C")])
         items[0].stop()
         precondition(a.read() == nil && list.runningCount == 2)
@@ -118,7 +124,7 @@ struct MultiProxyTests {
         ping([(c,"C")])
         list.start(items[0])
         try await wait("A restarted") { items[0].running }
-        let again = try connect(items[0].listenPort, socks: true)
+        let again = try connect(items[0].listenPort, backend: backendA, socks: true)
         ping([(again,"A"), (c,"C")])
         list.close()
         precondition(again.read() == nil && c.read() == nil)

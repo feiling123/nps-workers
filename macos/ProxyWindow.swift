@@ -119,7 +119,8 @@ final class ProxyController: ObservableObject, Identifiable {
         // 只在主线程确认启动仍然有效后才开放本机端口。
         let proxy: LoopbackProxy
         do {
-            proxy = try LoopbackProxy(port: port, backend: { _ in relay.openStream() })
+            // R12G：把 SOCKS5/HTTP CONNECT 解析出的目标随 OPEN 帧发给 NPC 按流拨号。
+            proxy = try LoopbackProxy(port: port, backend: { target in relay.openStream(target: target) })
         } catch {
             relay.close()
             startDidFail(error, generation: expected)
@@ -514,8 +515,8 @@ private struct ProxyDetail: View {
                         .disabled(item.busy || item.deviceID == nil)
                         .help("仅用于未启用管理员密钥的旧版注册流程")
                 }
-                Text(item.deviceID.map { "设备 \($0.prefix(12))… · 仅连接 NPC 的固定服务" }
-                     ?? "使用 ⌘D 创建的设备密钥。每台 NPC 仅连接启动时指定的固定服务。")
+                Text(item.deviceID.map { "设备 \($0.prefix(12))… · 目标按流转发给 NPC 拨号" }
+                     ?? "使用 ⌘D 创建的设备密钥。SOCKS5/HTTP CONNECT 目标按流转发给 NPC，在其可达网络内代为连接。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Label("本地演示", systemImage: "desktopcomputer")

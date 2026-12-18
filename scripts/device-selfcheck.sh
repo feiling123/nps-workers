@@ -1,8 +1,8 @@
 #!/bin/sh
-# 设备端部署前自检（R12E，macOS/Linux）：以显式参数模式启动 npc，在观察
-# 窗口内等待 ready（显式 -ws/-key 模式连接成功后 npc 向 stdout 打印一行
-# ready），验证中继可达且设备密钥鉴权通过。-target 固定为丢弃端口
-# 127.0.0.1:9：npc 只在收到 OPEN 流后才拨号，自检期间不会触碰该地址。
+# 设备端部署前自检（R12E/R12G，macOS/Linux）：以显式参数模式启动 npc，
+# 在观察窗口内等待 ready（显式 -ws/-key 模式连接成功后 npc 向 stdout
+# 打印一行 ready），验证中继可达且设备密钥鉴权通过。npc 无 -target
+# 参数：流目标由 OPEN 载荷提供，自检期间无流、不拨号。
 # 用法：sh scripts/device-selfcheck.sh <npc二进制路径> <wss地址> <密钥64hex> [观察秒数=8]
 # 退出码：0 通过；1 失败（附最后 5 行输出）；2 参数错误。
 # 输出到终端；过程数据仅在系统临时目录暂存并于退出时删除，不写日志文件。
@@ -38,8 +38,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-echo "自检：$NPC 连接 ${ADDR}（-target 127.0.0.1:9，观察 ${WATCH}s，密钥已隐去）"
-"$NPC" -ws "$ADDR" -key "$KEY" -target 127.0.0.1:9 >"$TMP" 2>&1 &
+echo "自检：${NPC} 连接 ${ADDR}（观察 ${WATCH}s，密钥已隐去）"
+"$NPC" -ws "$ADDR" -key "$KEY" >"$TMP" 2>&1 &
 PID=$!
 
 waited=0
