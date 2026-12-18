@@ -19,6 +19,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var selection: String?
     /// R12I：详情区标签（设备 / 本机代理）。
     @Published var detailTab: AdminDetailTab = .device
+    /// R12J补：钥匙串写入后触发视图刷新（keyStore 本身不可观察）。
+    @Published private(set) var keyStoreRevision = 0
     /// R12J：设备密钥存取（演示/自检路径为内存版，不触真实钥匙串）。
     let keyStore: DeviceKeyStoring
     @Published private(set) var rows: [AdminSnapshot.Device] = []
@@ -64,6 +66,12 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
         guard detailTab == .proxy, let item = ProxyList.shared.selected,
               item.keyHex.isEmpty, let key = keyStore.load(record: recordID) else { return }
         item.keyHex = key
+    }
+
+    /// R12J补：钥匙串写入后触发视图刷新并尝试回填。
+    func bumpKeyStore() {
+        keyStoreRevision &+= 1
+        if let record = selection { fillProxyKeyFromStore(recordID: record) }
     }
 
     init(localPort: UInt16? = nil, adminPath: String = "/admin",
@@ -1039,6 +1047,22 @@ private struct ProxyQuickCard: View {
         return model.keyStore.load(record: device.record_id)
     }
 
+    /// 手动粘贴的合法密钥与钥匙串不同且已选中设备时可保存（老设备补录入）。
+    private var canSaveKey: Bool {
+        guard model.selectedDevice != nil,
+              ProxyController.parseKey(item.keyHex) != nil,
+              storedKey != item.keyHex else { return false }
+        return true
+    }
+
+    /// 侧栏选中变化或卡片出现时：字段为空且钥匙串有存则自动回填。
+    private func fillIfNeeded() {
+        guard item.keyHex.isEmpty, !item.busy,
+              let device = model.selectedDevice,
+              let key = model.keyStore.load(record: device.record_id) else { return }
+        item.keyHex = key
+    }
+
     private var keySourceCaption: String {
         if item.keyHex.isEmpty {
             return "密钥来源：手动输入（可从钥匙串填充）"
@@ -1072,6 +1096,24 @@ private struct ProxyQuickCard: View {
             SecureField("粘贴此 NPC 的 64 位设备密钥", text: $item.keyHex)
                 .textFieldStyle(.roundedBorder)
                 .disabled(item.busy)
+            HStack(spacing: 10) {
+                if let stored = storedKey, item.keyHex != stored, !item.busy {
+                    Button("从钥匙串填充") { item.keyHex = stored }
+                }
+                if canSaveKey, !item.busy {
+                    Button("保存到钥匙串") {
+                        if let device = model.selectedDevice {
+                            model.keyStore.save(key: item.keyHex, record: device.record_id)
+                            model.bumpKeyStore()
+                        }
+                    }
+                }
+                if model.selectedDevice == nil && !item.busy {
+                    Text("保存需先在左侧选中对应设备").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .buttonStyle(.link)
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("用户名（可选）").font(.caption).foregroundStyle(.secondary)
@@ -1119,5 +1161,8 @@ private struct ProxyQuickCard: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+        .onAppear { fillIfNeeded() }
+        .onChange(of: model.selection) { _ in fillIfNeeded() }
+        .onChange(of: model.keyStoreRevision) { _ in fillIfNeeded() }
     }
 }
