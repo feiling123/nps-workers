@@ -6,7 +6,7 @@ final class Preview: NSObject, NSApplicationDelegate {
     private var capture: CaptureWindow?
     private var presence: PresenceWindow?
     private lazy var statusView = StatusView()
-    private lazy var proxyWindow = ProxyWindow()
+    private lazy var proxyWindow = ProxyWindow(list: .shared)
     private lazy var adminWindow = AdminWindow()
     private let notes = NotesStore()
     private lazy var editor = InventoryEditor(store: notes)

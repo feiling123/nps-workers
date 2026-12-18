@@ -293,7 +293,7 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
     /// R12I：默认与主窗口代理页共享同一 ProxyList；测试可注入独立实例。
     private let list: ProxyList
 
-    init(list: ProxyList = .shared) {
+    init(list: ProxyList) {
         self.list = list
         super.init()
         window.title = "网络代理"
