@@ -1065,12 +1065,15 @@ private struct ProxyQuickCard: View {
 
     private var keySourceCaption: String {
         if item.keyHex.isEmpty {
+            if let device = model.selectedDevice, storedKey == nil {
+                return "「\(device.name)」的密钥尚未存入钥匙串（旧版创建的设备）。粘贴一次并点「保存到钥匙串」，以后自动回填；密钥丢失则在「设备」页轮换后重编 npc。"
+            }
             return "密钥来源：手动输入（可从钥匙串填充）"
         }
         if let stored = storedKey, item.keyHex == stored {
             return "密钥来源：钥匙串（可手动覆盖）"
         }
-        return "密钥来源：手动"
+        return "密钥来源：手动（粘贴后可保存到钥匙串）"
     }
 
     var body: some View {
