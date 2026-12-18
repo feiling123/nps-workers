@@ -1,0 +1,1 @@
+只改 macos/AdminSnapshot.swift 与 macos/tests/AdminSnapshotTests.swift。负责契约中的可选模型、严格解析、离线正反例测试，保持原有字段严格校验、旧响应可读。网络字段拒绝未定义键、非法 IPv4/IPv6、控制字符、过长字段（region/city 最多 128 标量，organization 256），asn 1...4294967295；支持可选值缺失/null。仅做数据模型，不做显示、不改 API。报告角色 mac。

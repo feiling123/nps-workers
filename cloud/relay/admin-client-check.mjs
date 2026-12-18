@@ -68,6 +68,8 @@ const server = createServer(async (req, res) => {
         if (res.destroyed) return;
       }
     }
+    const network = req.headers['x-nps-device-network'];
+    assert.equal(network, req.method === 'GET' && req.url === devicesRoot ? '1' : undefined);
     const parts = [];
     let size = 0;
     for await (const chunk of req) {
@@ -78,6 +80,7 @@ const server = createServer(async (req, res) => {
     const response = await mf.dispatchFetch('https://relay.test' + req.url, {
       method:req.method,
       headers:{authorization:req.headers.authorization ?? '', 'content-type':'application/json',
+        ...(network ? {'X-NPS-Device-Network':network} : {}),
         ...(req.headers['if-match'] ? {'if-match':req.headers['if-match']} : {})},
       body:parts.length ? Buffer.concat(parts) : undefined
     });

@@ -10,6 +10,7 @@
 // paths only obfuscate; authentication stays with ADMIN_KEY and the handshake.
 import {RelayRoom} from './room.mjs';
 import {admin, managedRoom} from './device-index.mjs';
+import {withIngressNetwork} from './npc-network.mjs';
 
 export {RelayRoom};
 export {DeviceIndex} from './device-index.mjs';
@@ -123,7 +124,8 @@ export default {
       if (relay) {
         if (request.headers.get('Upgrade') !== 'websocket') return new Response('not found', {status: 404});
         const room = env.ADMIN_KEY ? managedRoom(env, relay[0]) : env.RELAY.get(env.RELAY.idFromName(relay[0]));
-        return room.fetch(routing.relayPath === DEFAULT_RELAY ? request : reroute(request, routing.relayPath, DEFAULT_RELAY));
+        const forwarded = routing.relayPath === DEFAULT_RELAY ? request : reroute(request, routing.relayPath, DEFAULT_RELAY);
+        return room.fetch(env.ADMIN_KEY && relay[1] === 'npc' ? withIngressNetwork(forwarded, request) : forwarded);
       }
     } else if (request.method === 'GET' &&
         (relayShape(url.pathname, DEFAULT_RELAY) || relayShape(url.pathname, routing.badRelayBase))) {

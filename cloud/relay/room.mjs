@@ -18,6 +18,7 @@
 import {DurableObject} from 'cloudflare:workers';
 import {encodeFrame, decodeFrame, FLAGS} from './frames.mjs';
 import {indexFor} from './device-index.mjs';
+import {networkHeader, roomNetwork} from './npc-network.mjs';
 
 const DEVICE_ID = /^[0-9a-f]{32}$/;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
@@ -72,19 +73,25 @@ export class RelayRoom extends DurableObject {
       const npc = this.sides.get('npc');
       // sides.mac stays a boolean: any live mac counts as connected.
       const sides = {npc:this.alive(npc), mac:this.alive(this.sides.get('mac1')) || this.alive(this.sides.get('mac2'))};
-      const last_seen_ms = npc?.authed ? npc.lastSeen : (await this.storage().get('lastNpc')) ?? 0;
-      return Response.json({sides, last_seen_ms});
+      const includeNetwork = request.headers.get(networkHeader) === '1';
+      const stored = npc?.authed ? null : await this.storage().get(
+        includeNetwork ? ['lastNpc', 'lastNpcNetwork'] : ['lastNpc']);
+      const last_seen_ms = npc?.authed ? npc.lastSeen : stored.get('lastNpc') ?? 0;
+      const status = {sides, last_seen_ms};
+      if (includeNetwork) status.npc_network = npc?.authed ? npc.network : stored.get('lastNpcNetwork') ?? null;
+      return Response.json(status);
     }
     if (request.method === 'POST' && url.pathname === '/internal/revoke') {
       this.teardown(4003, 'revoked');
-      await this.storage().delete('lastNpc');
+      await this.storage().delete(['lastNpc', 'lastNpcNetwork']);
       return new Response(null, {status:204});
     }
     const register = request.method === 'POST' && /^\/register\/([0-9a-f]{32})$/.exec(url.pathname);
     if (register) return this.register(register[1], request);
     const relay = /^\/relay\/([0-9a-f]{32})\/(npc|mac)$/.exec(url.pathname);
     if (request.method === 'GET' && relay && request.headers.get('Upgrade') === 'websocket') {
-      return this.connect(relay[1], relay[2]);
+      const network = this.env.ADMIN_KEY && relay[2] === 'npc' ? roomNetwork(request) : null;
+      return this.connect(relay[1], relay[2], network);
     }
     return new Response('not found', {status: 404});
   }
@@ -102,7 +109,7 @@ export class RelayRoom extends DurableObject {
     return new Response(null, {status: 204});
   }
 
-  connect(device_id, role) {
+  connect(device_id, role, network) {
     // Two macs share one room; a third one is refused while both slots are busy.
     if (role === 'mac') role = this.sides.has('mac1') ? (this.sides.has('mac2') ? null : 'mac2') : 'mac1';
     if (!role || this.sides.has(role)) return new Response('role busy', {status: 409});
@@ -110,7 +117,7 @@ export class RelayRoom extends DurableObject {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
     const side = {
-      role, device_id, socket: server, authed: false, dead: false,
+      role, device_id, network, socket: server, authed: false, dead: false,
       challenge: crypto.getRandomValues(new Uint8Array(32)),
       lastSeen: Date.now(), queue: Promise.resolve(),
     };
@@ -205,7 +212,10 @@ export class RelayRoom extends DurableObject {
     if (side.dead || this.sides.get(side.role) !== side) return;
     if (answer && expected && constantTimeEqual(answer, expected)) {
       side.authed = true;
-      if (this.env.ADMIN_KEY && side.role === 'npc') this.state.waitUntil(this.storage().put('lastNpc', side.lastSeen));
+      if (this.env.ADMIN_KEY && side.role === 'npc') {
+        // One snapshot per authenticated connection. Heartbeats only change lastSeen.
+        this.state.waitUntil(this.storage().put({lastNpc:side.lastSeen, lastNpcNetwork:side.network}));
+      }
       // The mac welcome reports whether the npc side is online and where the
       // mac starts numbering its own streams.
       const welcome = {type: 'welcome', protocol: 'nps/2', role: side.role};

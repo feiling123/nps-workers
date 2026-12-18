@@ -2,6 +2,7 @@
 import {DurableObject} from 'cloudflare:workers';
 import {deviceName} from './admin-input.mjs';
 import {auditWindow} from './audit.mjs';
+import {networkHeader} from './npc-network.mjs';
 
 const maxDevices = 30;
 const headers = {'cache-control':'no-store'};
@@ -38,10 +39,14 @@ export async function admin(request, env) {
   }
   // Forward only a whitelisted method/path and JSON, never the bearer or other headers.
   const opts = {method:request.method};
+  // Older clients reject every unknown field. Only expand an authenticated list on request.
+  if (pathname === '/admin/devices' && request.method === 'GET' && request.headers.get(networkHeader) === '1') {
+    opts.headers = {[networkHeader]:'1'};
+  }
   const match = request.headers.get('if-match');
   if (match !== null) {
     if (!/^"[1-9][0-9]{0,15}"$/.test(match)) return fail(400, 'invalid_revision');
-    opts.headers = {'if-match':match};
+    opts.headers = {...opts.headers, 'if-match':match};
   }
   try {
     if (request.body) {
@@ -131,14 +136,18 @@ export class DeviceIndex extends DurableObject {
       return reply({now_ms, events:auditWindow((await this.store.get('history')) ?? [], now_ms)});
     }
     if (path === '/admin/devices' && method === 'GET') {
+      const includeNetwork = request.headers.get(networkHeader) === '1';
       const rows = await this.store.list({prefix:'device:'});
       const devices = await Promise.all(Array.from(rows.values(), async row => {
         const {record_id, device_id, name, created_ms, revoked, revision = 1} = row;
-        const status = await managedRoom(this.bindings, device_id).fetch('https://room.invalid/internal/status');
+        const opts = includeNetwork && !revoked ? {headers:{[networkHeader]:'1'}} : {};
+        const status = await managedRoom(this.bindings, device_id).fetch('https://room.invalid/internal/status', opts);
         if (!status.ok) throw Error('status unavailable');
-        const {sides, last_seen_ms} = await status.json();
+        const {sides, last_seen_ms, npc_network} = await status.json();
         const live = revoked ? {npc:false, mac:false} : sides;
-        return {record_id, device_id, name, created_ms, revision, revoked, online:live.npc, last_seen_ms, sides:live};
+        const device = {record_id, device_id, name, created_ms, revision, revoked, online:live.npc, last_seen_ms, sides:live};
+        if (includeNetwork && !revoked && npc_network) device.npc_network = npc_network;
+        return device;
       }));
       devices.sort((a,b) => a.created_ms - b.created_ms || a.record_id.localeCompare(b.record_id));
       return reply({now_ms:Date.now(), devices});

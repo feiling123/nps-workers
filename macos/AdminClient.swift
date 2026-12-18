@@ -75,6 +75,8 @@ final class AdminClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         var request = URLRequest(url: requestURL(resource: resource, path: path))
         request.httpMethod = method
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let deviceList = method == "GET" && resource == "devices" && path.isEmpty
+        if deviceList { request.setValue("1", forHTTPHeaderField: "X-NPS-Device-Network") }
         if let revision { request.setValue("\"\(revision)\"", forHTTPHeaderField: "If-Match") }
         if let name {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -92,8 +94,9 @@ final class AdminClient: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         default: throw Failure.unavailable
         }
         var data = Data()
+        let responseLimit = deviceList ? 131072 : 65536
         for try await byte in bytes {
-            guard data.count < 65536 else { throw Failure.invalid }
+            guard data.count < responseLimit else { throw Failure.invalid }
             data.append(byte)
         }
         return data

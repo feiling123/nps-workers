@@ -18,6 +18,7 @@ export function makeRelay(bindings = {}, outboundHandler, roomSource) {
         modulesRoot: fileURLToPath(new URL('./', import.meta.url)),
         modules: {
           'index.mjs': {type: 'esm', contents: readFileSync(new URL('./index.mjs', import.meta.url), 'utf8')},
+          'npc-network.mjs': {type: 'esm', contents: readFileSync(new URL('./npc-network.mjs', import.meta.url), 'utf8')},
           'device-index.mjs': {type:'esm', contents:readFileSync(new URL('./device-index.mjs', import.meta.url),'utf8')},
           'admin-input.mjs': {type:'esm', contents:readFileSync(new URL('./admin-input.mjs', import.meta.url),'utf8')},
           'audit.mjs': {type:'esm', contents:readFileSync(new URL('./audit.mjs', import.meta.url),'utf8')},

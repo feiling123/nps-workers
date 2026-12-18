@@ -1022,6 +1022,7 @@ private struct AdminView: View {
                 Divider().padding(.vertical, 2)
                 fieldRow("创建时间", Self.deviceTime(ms: device.created_ms))
                 fieldRow("最近上报", device.last_seen_ms == 0 ? "尚未上报" : Self.deviceTime(ms: device.last_seen_ms))
+                networkRows(device)
                 fieldRow("记录版本", "v\(String(device.revision))")
                 SettingsRow("连接状态") {
                     Text(device.sides.npc ? "NPC 已连接" : "NPC 未连接")
@@ -1055,6 +1056,67 @@ private struct AdminView: View {
                 .lineLimit(1).truncationMode(.middle)
                 .help(value)
         }
+    }
+
+    @ViewBuilder
+    private func networkRows(_ device: AdminSnapshot.Device) -> some View {
+        if let network = device.npc_network {
+            SettingsRow(device.online ? "公网 IP" : "上次公网 IP") {
+                Text(network.ip)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(network.ip)
+                Button {
+                    let board = NSPasteboard.general
+                    board.clearContents()
+                    board.setString(network.ip, forType: .string)
+                } label: {
+                    Image(systemName: "doc.on.doc").foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制公网 IP")
+                .help("复制公网 IP")
+            }
+            let place = Self.placeText(network)
+            SettingsRow("IP 归属地") {
+                Text(place.isEmpty ? "未知" : place)
+                    .textSelection(.enabled)
+                    .lineLimit(2).help(place)
+            }
+            if network.organization != nil || network.asn != nil {
+                SettingsRow("网络组织") {
+                    if let organization = network.organization {
+                        Text(organization)
+                            .textSelection(.enabled)
+                            .lineLimit(1).truncationMode(.middle)
+                            .help(organization)
+                    }
+                    if let asn = network.asn {
+                        Text("AS\(String(asn))").font(.system(.callout, design: .monospaced))
+                            .foregroundStyle(.secondary).fixedSize().textSelection(.enabled)
+                    }
+                }
+            }
+        } else {
+            SettingsRow("公网 IP") {
+                Text("暂无记录").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    /// R13G：归属地文案：国家码转简体中文，省/市保留原文，去相邻重复。
+    private static func placeText(_ network: AdminSnapshot.Network) -> String {
+        var parts: [String] = []
+        if let country = network.country, !country.isEmpty {
+            parts.append(Locale(identifier: "zh_CN").localizedString(forRegionCode: country) ?? country)
+        }
+        for part in [network.region, network.city] {
+            if let part, !part.isEmpty { parts.append(part) }
+        }
+        var unique: [String] = []
+        for part in parts where unique.last != part { unique.append(part) }
+        return unique.joined(separator: " · ")
     }
 
     private func issuedCard(_ issued: AdminClient.Issued) -> some View {

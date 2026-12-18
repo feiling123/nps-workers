@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {makeRelay} from './local-fixture.mjs';
+import {ingressNetwork, roomNetwork, withIngressNetwork} from './npc-network.mjs';
 import {encodeFrame, decodeFrame, FLAGS} from './frames.mjs';
 
 const ORIGIN = 'https://relay.test';
@@ -1237,4 +1238,84 @@ test('a high local ID cannot exhaust the other mac and npc loss closes both', as
     }
     for (const event of await withTimeout(closed, 3000, 'npc loss')) assert.equal(event.code, 1000);
   } finally { await mf.dispose(); }
+});
+
+test('only authenticated NPC ingress updates the optional owner network snapshot', async () => {
+  const token = 'synthetic-device-owner-'.repeat(2);
+  const mf = makeRelay({ADMIN_KEY:token, ADMIN_PATH:'/owner', RELAY_PATH:'/link'});
+  const api = management(mf, token, '/owner/devices');
+  try {
+    const {body:device} = await api('POST', '', {name:'network test'});
+    const secret = await credential(device);
+    const list = async () => {
+      const res = await mf.dispatchFetch(ORIGIN + '/owner/devices', {
+        headers:{authorization:'Bearer ' + token, 'X-NPS-Device-Network':'1'}});
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('cache-control'), 'no-store');
+      return (await res.json()).devices[0];
+    };
+    const open = async (role, ip, cf = {}) => {
+      const res = await mf.dispatchFetch(ORIGIN + '/link/' + device.device_id + '/' + role, {
+        cf, headers:{Upgrade:'websocket','CF-Connecting-IP':ip,
+          'X-NPS-Edge-Network':encodeURIComponent('{"ip":"192.0.2.19"}'), 'X-Forwarded-For':'192.0.2.18'}
+      });
+      assert.equal(res.status, 101);
+      res.webSocket.accept();
+      channelFor(res.webSocket);
+      return res.webSocket;
+    };
+    const anon = await mf.dispatchFetch(ORIGIN+'/owner/devices',{headers:{'X-NPS-Device-Network':'1'}});
+    assert.equal(anon.status,401);
+    const address = '203.0.113.25';
+    const npc = await open('npc', address, {country:'AU',region:'Western Australia',city:'Perth',
+      asOrganization:'Example Network',asn:64496,latitude:'-31.9'});
+    assert.equal((await list()).npc_network,undefined);
+    await answerChallenge(npc, secret);
+    const first = {ip:address,country:'AU',region:'Western Australia',city:'Perth',
+      organization:'Example Network',asn:64496};
+    assert.deepEqual((await list()).npc_network,first);
+    assert.equal('npc_network' in (await api('GET')).body.devices[0],false);
+    for (const ip of ['192.0.2.1','192.0.2.2']) {
+      const mac = await open('mac', ip);
+      const welcome = await answerChallenge(mac,secret);
+      assert.equal(welcome.npc_network,undefined);
+    }
+    assert.deepEqual((await list()).npc_network,first);
+    npc.close();
+    for (let i = 0; i < 40 && (await list()).online; i++) await sleep(20);
+    await mf.unsafeEvictDurableObject('relay','RelayRoom',{name:'managed:' + device.device_id,webSockets:'close'});
+    const offline = await list();
+    assert.equal(offline.online,false);
+    assert.deepEqual(offline.npc_network,first);
+    const denied = await open('npc','192.0.2.33');
+    await nextText(denied);
+    denied.send(JSON.stringify({type:'response',protocol:'nps/2',response:'AAAA'}));
+    assert.equal(JSON.parse(await nextText(denied)).type,'denied');
+    assert.deepEqual((await list()).npc_network,first);
+    const next = await open('npc','2001:db8::1',{country:'JP',region:null,city:null,asn:null,asOrganization:null});
+    await answerChallenge(next,secret);
+    assert.deepEqual((await list()).npc_network,{ip:'2001:db8::1',country:'JP'});
+    const rotated = await api('POST','/' + device.device_id + '/rotate',undefined,device.revision);
+    assert.equal(rotated.status,201);
+    assert.equal((await list()).npc_network,undefined);
+    assert.equal((await api('DELETE','/'+rotated.body.device_id,undefined,rotated.body.revision)).status,204);
+    assert.equal(await list(),undefined);
+  } finally { await mf.dispose(); }
+});
+
+test('network metadata handles missing fields, international names and pseudo IPv4', () => {
+  const synthetic = (headers, cf) => ({headers:new Headers(headers),cf});
+  const client = new Request(ORIGIN, {headers:{'X-NPS-Edge-Network':'spoofed'}});
+  for (const ip of ['', 'host.test', '300.0.0.1', '::1::1', '203.0.113.5, 203.0.113.7']) {
+    const original = synthetic({'CF-Connecting-IP':ip});
+    assert.equal(roomNetwork(withIngressNetwork(client,original)),null);
+  }
+  const edge = synthetic({'CF-Connecting-IP':'240.1.2.3','CF-Connecting-IPv6':'2001:db8::7'},
+    {country:'DE',city:'München',region:'Bayern',asOrganization:'示例网络',asn:64512});
+  assert.deepEqual(roomNetwork(withIngressNetwork(client,edge)),
+    {ip:'2001:db8::7',country:'DE',city:'München',region:'Bayern',organization:'示例网络',asn:64512});
+  assert.equal(ingressNetwork(synthetic({'CF-Connecting-IP':'240.1.2.3'})),null);
+  const partial = synthetic({'CF-Connecting-IP':'203.0.113.4','CF-Connecting-IPv6':'2001:db8::3'},
+    {country:'XX',city:'bad\nvalue',region:'r'.repeat(129),asn:-1,asOrganization:'x'.repeat(257)});
+  assert.deepEqual(roomNetwork(withIngressNetwork(client,partial)),{ip:'203.0.113.4'});
 });
