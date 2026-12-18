@@ -1,0 +1,1 @@
+只修改 cloud/relay/room.mjs 和 coordination/R13C/reports/worker.md。按本批 BOARD 实现。一种方案：sides 键为 npc、mac1、mac2，异步回调用对象身份判断。每个 Mac 独立 Map，房间保存 NPC 流号→所属 Mac 和本地流号。保留 firstStreamID 逻辑，NPC 流号按 Math.max(nextStreamID, Mac流号) 递增并检查 UInt32 上限，Mac 不能访问他人流。NPC 发起 OPEN 无归属直接 RESET。按连接独立清理，房间关闭清掉所有映射。不要改测试，其他人写。

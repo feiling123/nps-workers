@@ -8,6 +8,8 @@ enum RelayClientError: Error, Equatable, LocalizedError {
     case upgradeFailed(String)
     case handshakeTimeout
     case denied
+    case npcUnavailable
+    case capacity
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +17,8 @@ enum RelayClientError: Error, Equatable, LocalizedError {
         case .upgradeFailed(let detail): return "中继 WebSocket 升级失败：\(detail)"
         case .handshakeTimeout: return "中继握手超时。"
         case .denied: return "中继握手被拒绝：指纹校验未通过。"
+        case .capacity: return "此设备的两条 Mac 连接已被占用，请先停止其中一条。"
+        case .npcUnavailable: return "设备离线或中继未确认设备在线，请检查 NPC 与中继版本。"
         }
     }
 }
@@ -94,6 +98,8 @@ final class RelayClient {
     private let stateLock = NSLock()
     private var authed = false
     private var alive = true
+    private var npcOnline = false
+    private var closeHandler: (() -> Void)?
     private var heartbeatTimer: DispatchSourceTimer?
 
     /// 连接中继并完成升级与握手；失败即抛错并关闭连接。
@@ -122,11 +128,16 @@ final class RelayClient {
                 throw RelayClientError.handshakeTimeout
             }
             stateLock.lock()
-            let authedNow = authed
+            let authedNow = authed && alive
+            let online = npcOnline
             stateLock.unlock()
             guard authedNow else {
                 close()
                 throw RelayClientError.denied
+            }
+            guard online else {
+                close()
+                throw RelayClientError.npcUnavailable
             }
             startHeartbeat()
         } catch {
@@ -137,17 +148,29 @@ final class RelayClient {
 
     var device: String { deviceID }
 
-    /// 开一条虚拟流：发送 OPEN 并返回可用于双向读写的隧道连接。
+    /// 注册与断线可能同时发生。回调始终在锁外运行。
+    func setCloseHandler(_ handler: @escaping () -> Void) {
+        stateLock.lock()
+        let disconnected = !alive
+        if !disconnected { closeHandler = handler }
+        stateLock.unlock()
+        if disconnected { handler() }
+    }
+
+    /// NPC 成功连接固定后端后才会确认。RESET、断线或超时均返回失败。
     func openStream() -> RelayStream? {
         streamsLock.lock()
+        guard nextStreamID != 0 else { streamsLock.unlock(); return nil }
         let streamID = nextStreamID
-        nextStreamID += 1
-        streamsLock.unlock()
+        nextStreamID &+= 1
         let stream = RelayStream(client: self, streamID: streamID)
-        streamsLock.lock()
         streams[streamID] = stream
         streamsLock.unlock()
-        sendFrame(streamID: streamID, flags: RelayFrame.flagOpen, payload: Data())
+        guard sendFrame(streamID: streamID, flags: RelayFrame.flagOpen, payload: Data()),
+              stream.waitForAck() else {
+            stream.close()
+            return nil
+        }
         return stream
     }
 
@@ -173,15 +196,22 @@ final class RelayClient {
     /// 关闭整条链路并结束全部流。
     func close() {
         stateLock.lock()
+        guard alive else { stateLock.unlock(); return }
         alive = false
+        let notify = closeHandler
+        closeHandler = nil
+        let timer = heartbeatTimer
+        heartbeatTimer = nil
         stateLock.unlock()
-        heartbeatTimer?.cancel()
+        authSemaphore.signal()
+        timer?.cancel()
         socket.close()
         streamsLock.lock()
         let current = streams
         streams.removeAll()
         streamsLock.unlock()
         for stream in current.values { stream.finish() }
+        notify?()
     }
 
     // MARK: WebSocket 传输
@@ -216,6 +246,7 @@ final class RelayClient {
                 Self.debug("升级残留字节：\(head.count - range.upperBound)")
                 let lines = text.components(separatedBy: "\r\n")
                 let status = lines.first ?? ""
+                if status.contains(" 409 ") { throw RelayClientError.capacity }
                 guard status.contains(" 101 ") else {
                     throw RelayClientError.upgradeFailed("状态非 101：\(status)")
                 }
@@ -363,8 +394,14 @@ final class RelayClient {
                 sendWSMessage(opcode: 0x1, payload: encoded)
             }
         case "welcome":
+            guard let first = object["firstStreamID"] as? UInt32, first > 0 else {
+                authSemaphore.signal()
+                return
+            }
+            nextStreamID = first
             stateLock.lock()
             authed = true
+            npcOnline = object["npcOnline"] as? Bool == true
             stateLock.unlock()
             authSemaphore.signal()
         case "denied":
@@ -385,7 +422,12 @@ final class RelayClient {
             stream?.incoming(frame.payload)
         case RelayFrame.flagClose, RelayFrame.flagReset:
             finishStream(frame.streamID)
-        case RelayFrame.flagAck, RelayFrame.flagOpen:
+        case RelayFrame.flagAck:
+            streamsLock.lock()
+            let stream = streams[frame.streamID]
+            streamsLock.unlock()
+            stream?.acknowledge()
+        case RelayFrame.flagOpen:
             break
         default:
             break
@@ -422,8 +464,8 @@ final class RelayClient {
             }
             frame.append(contentsOf: mask)
             for (index, byte) in payload.enumerated() { frame.append(byte ^ mask[index % 4]) }
-            Self.debug("发送 WS 帧：\(frame.map { String(format: "%02x", $0) }.joined().prefix(60))…")
-            socket.write(frame)
+            Self.debug("发送 WS 帧：\(frame.count) 字节")
+            if !socket.write(frame) { close() }
         }
     }
 
@@ -446,7 +488,9 @@ final class RelayClient {
             self?.sendFrame(streamID: 0, flags: RelayFrame.flagHeartbeat, payload: Data())
         }
         timer.resume()
-        heartbeatTimer = timer
+        stateLock.lock()
+        if alive { heartbeatTimer = timer } else { timer.cancel() }
+        stateLock.unlock()
     }
 }
 
@@ -459,6 +503,22 @@ final class RelayStream: TunnelConnection {
     private var buffer = Data()
     private var closed = false
     private let signal = DispatchSemaphore(value: 0)
+    private let ready = DispatchSemaphore(value: 0)
+    private var acknowledged = false
+
+    fileprivate func acknowledge() {
+        lock.lock()
+        acknowledged = true
+        lock.unlock()
+        ready.signal()
+    }
+
+    fileprivate func waitForAck() -> Bool {
+        guard ready.wait(timeout: .now() + 7) == .success else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return acknowledged && !closed
+    }
 
     init(client: RelayClient, streamID: UInt32) {
         self.client = client
@@ -513,6 +573,7 @@ final class RelayStream: TunnelConnection {
         lock.lock()
         closed = true
         lock.unlock()
+        ready.signal()
         signal.signal()
     }
 }

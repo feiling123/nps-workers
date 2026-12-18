@@ -5,7 +5,7 @@ struct AdminClientTests {
     static func main() async {
         do {
             try await exercise()
-            print("PASS: Swift owner API, stale edits, lost rotation recovery, audit, removal and redirect rejection")
+            print("PASS: Swift owner API, concurrent edits and rotation/deletion, stale edits, lost rotation recovery, audit, removal and redirect rejection")
         } catch {
             print("FAIL: Swift owner API test")
             exit(1)
@@ -86,5 +86,83 @@ struct AdminClientTests {
         guard events.map(\.action) == ["delete","rotate","rotate","rename","rename","create"],
               events[3].result == "stale", events.allSatisfy({$0.record_id == device.record_id})
         else { throw AdminClient.Failure.invalid }
+
+        // 沿用两个独立会话及构建指定的管理路径。丢包注入已由前面的轮换消耗。
+        let issuedOne = try await client.issue(token, name: "并发 Mac 一")
+        let issuedTwo = try await peer.issue(token, name: "并发 Mac 二")
+        let pair = try await client.list(token)
+        guard pair.devices.count == 2,
+              let one = pair.devices.first(where: { $0.device_id == issuedOne.device_id }),
+              let two = pair.devices.first(where: { $0.device_id == issuedTwo.device_id }),
+              one.revision == 1, two.revision == 1,
+              one.name == "并发 Mac 一", two.name == "并发 Mac 二"
+        else { throw AdminClient.Failure.invalid }
+
+        // 同一版本同时改名：恰一成功、恰一 stale。
+        async let renameA = attempt { try await client.update(token, device: one, name: "并发改名一") }
+        async let renameB = attempt { try await peer.update(token, device: one, name: "并发改名二") }
+        let renameOutcomes = [await renameA, await renameB]
+        guard renameOutcomes.filter({ $0 == nil }).count == 1,
+              renameOutcomes.filter({ failure($0) == .stale }).count == 1
+        else { throw AdminClient.Failure.invalid }
+        let renamedList = try await client.list(token)
+        guard let oneNow = renamedList.devices.first(where: { $0.record_id == one.record_id }),
+              let twoNow = renamedList.devices.first(where: { $0.device_id == two.device_id }),
+              oneNow.revision == 2, twoNow.revision == 1
+        else { throw AdminClient.Failure.invalid }
+
+        // 不同设备同时修改：各自成功。
+        async let touchA = attempt { try await client.update(token, device: oneNow, name: "并发各自一") }
+        async let touchB = attempt { try await peer.update(token, device: twoNow, name: "并发各自二") }
+        guard await touchA == nil, await touchB == nil else { throw AdminClient.Failure.invalid }
+        let touchedList = try await peer.list(token)
+        guard let twoFresh = touchedList.devices.first(where: { $0.device_id == twoNow.device_id }),
+              twoFresh.revision == 2, twoFresh.name == "并发各自二",
+              touchedList.devices.first(where: { $0.record_id == one.record_id })?.revision == 3
+        else { throw AdminClient.Failure.invalid }
+
+        // 同时轮换与删除同一设备：只能一个成功，另一方为 missing 或 stale。
+        async let rotateTwo = attempt { _ = try await client.issue(token, replacing: twoFresh) }
+        async let removeTwo = attempt { try await peer.remove(token, device: twoFresh) }
+        let clashOutcomes = [await rotateTwo, await removeTwo]
+        guard clashOutcomes.filter({ $0 == nil }).count == 1,
+              clashOutcomes.compactMap(failure).allSatisfy({ $0 == .missing || $0 == .stale })
+        else { throw AdminClient.Failure.invalid }
+
+        // 核对最终状态与版本。
+        let settled = try await peer.list(token)
+        guard let survivor = settled.devices.first(where: { $0.record_id == one.record_id }),
+              survivor.device_id == issuedOne.device_id,
+              survivor.name == "并发各自一", survivor.revision == 3
+        else { throw AdminClient.Failure.invalid }
+        if clashOutcomes[0] == nil {
+            // 轮换胜出：同记录换新 device_id，版本 3，名称保留。
+            guard settled.devices.count == 2,
+                  let rotated = settled.devices.first(where: { $0.record_id == two.record_id }),
+                  rotated.device_id != two.device_id, rotated.revision == 3,
+                  rotated.name == "并发各自二"
+            else { throw AdminClient.Failure.invalid }
+        } else {
+            // 删除胜出：记录二不复存在。
+            guard settled.devices.count == 1,
+                  !settled.devices.contains(where: { $0.record_id == two.record_id })
+            else { throw AdminClient.Failure.invalid }
+        }
+
+        // 清空测试设备。
+        for remain in settled.devices { try await client.remove(token, device: remain) }
+        let empty = try await client.list(token)
+        guard empty.devices.isEmpty else { throw AdminClient.Failure.invalid }
+    }
+
+    /// R13C：把可抛错的异步操作包成返回 Error? 的并发子任务（nil = 成功）。
+    private static func attempt(_ work: @escaping () async throws -> Void) async -> Error? {
+        do { try await work() } catch { return error }
+        return nil
+    }
+
+    /// R13C：提取 AdminClient.Failure 类别，便于断言 stale / missing。
+    private static func failure(_ error: Error?) -> AdminClient.Failure? {
+        error as? AdminClient.Failure
     }
 }

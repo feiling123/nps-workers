@@ -1,10 +1,10 @@
 // R11/M5 npc 侧演示运行器：以指定设备密钥连接本地中继，收到 mac 侧
-// OPEN 的流后拨号固定本地目标（假后端）并双向泵数据。仅本机回环，
-// 不联网、不持久化、无配置或控制通道；协议细节由 npc/relay 包实现。
+// OPEN 的流后拨号固定本地目标（假后端）并双向泵数据；后端连接成功
+// 才回 ACK、失败回 RESET（R13A 手动确认）。仅本机回环、不联网、
+// 不持久化、无配置或控制通道；协议细节由 npc/relay 包实现。
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/hex"
 	"flag"
@@ -22,7 +22,7 @@ const chunkSize = 32 * 1024
 
 // 编译时注入的连接信息（-ldflags "-X main.injectedURL=... -X main.injectedKey=..."），
 // URL 形态与 -ws 相同（裸 host:port、ws|http、wss|https，均可带路径）。
-// 注入后无需任何参数即可运行，且不输出任何日志（静默模式），
+// 注入后仍需提供固定服务地址，正常连接时不输出 ready，
 // 便于作为零配置客户端分发。
 var (
 	injectedURL string
@@ -55,7 +55,11 @@ func main() {
 	}
 
 	deviceID := relay.DeviceID(key)
-	client, err := relay.Dial(context.Background(), *ws, "/relay/"+deviceID+"/npc", key, relay.DefaultConfig())
+	// 手动确认模式（R13A）：对端 OPEN 不自动回 ACK，待固定后端连接
+	// 成功后 Accept 回 ACK；失败即 ResetStream 回 RESET。
+	cfg := relay.DefaultConfig()
+	cfg.ManualAck = true
+	client, err := relay.Dial(context.Background(), *ws, "/relay/"+deviceID+"/npc", key, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "中继连接失败：", err)
 		os.Exit(1)
@@ -64,81 +68,132 @@ func main() {
 		fmt.Println("ready")
 	}
 
-	var mu sync.Mutex
-	conns := make(map[uint32]net.Conn)
 	defer client.Close()
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	group := &localStreams{client: client, dial: func(ctx context.Context) (net.Conn, error) {
+		return dialer.DialContext(ctx, "tcp", *target)
+	}}
+	defer group.stop()
 	for {
 		event, err := client.Read()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "中继事件读取结束：", err)
-			mu.Lock()
-			for _, conn := range conns {
-				conn.Close()
-			}
-			mu.Unlock()
-			os.Exit(0)
+			return
 		}
-		switch event.Kind {
-		case relay.EventOpen:
-			conn, dialErr := net.DialTimeout("tcp", *target, 5*time.Second)
-			if dialErr != nil {
-				fmt.Fprintln(os.Stderr, "假后端拨号失败：", dialErr)
-				_ = client.ResetStream(event.StreamID)
-				continue
-			}
-			mu.Lock()
-			conns[event.StreamID] = conn
-			mu.Unlock()
-			go pumpLocalToStream(client, event.StreamID, conn)
-		case relay.EventData:
-			mu.Lock()
-			conn := conns[event.StreamID]
-			mu.Unlock()
-			if conn == nil {
-				_ = client.ResetStream(event.StreamID)
-				continue
-			}
-			if _, writeErr := conn.Write(event.Data); writeErr != nil {
-				dropStream(client, &mu, conns, event.StreamID)
-			}
-		case relay.EventClose, relay.EventReset:
-			dropStream(client, &mu, conns, event.StreamID)
-		case relay.EventAck, relay.EventHeartbeat:
-		}
+		group.handle(event)
 	}
 }
 
-// pumpLocalToStream 把本地连接读到的数据发给中继流；EOF 即关流。
-func pumpLocalToStream(client *relay.Client, streamID uint32, conn net.Conn) {
-	reader := bufio.NewReaderSize(conn, chunkSize)
-	buffer := make([]byte, chunkSize)
-	for {
-		count, err := reader.Read(buffer)
-		if count > 0 {
-			if sendErr := client.Send(streamID, buffer[:count]); sendErr != nil {
-				conn.Close()
+// 一个后端阻塞时，另一台 Mac 的数据、心跳、撤销仍由主循环处理。
+// 所有流共用启动时指定的同一个固定服务地址。
+type streamClient interface {
+	Accept(uint32) error
+	ResetStream(uint32) error
+	CloseStream(uint32) error
+	Send(uint32, []byte) error
+}
+
+type localStreams struct {
+	client streamClient
+	dial   func(context.Context) (net.Conn, error)
+	active sync.Map // uint32 -> *localStream
+}
+
+type localStream struct {
+	cancel context.CancelFunc
+	writes chan []byte
+}
+
+// handle 只由中继读取循环调用，只有该循环向 writes 发送和关闭它。
+func (g *localStreams) handle(event relay.Event) {
+	id := event.StreamID
+	if event.Kind == relay.EventOpen {
+		ctx, cancel := context.WithCancel(context.Background())
+		stream := &localStream{cancel: cancel, writes: make(chan []byte, 16)}
+		g.active.Store(id, stream)
+		go g.run(ctx, id, stream)
+		return
+	}
+	value, ok := g.active.Load(id)
+	if !ok {
+		return
+	}
+	stream := value.(*localStream)
+	switch event.Kind {
+	case relay.EventData:
+		select {
+		case stream.writes <- event.Data:
+		default:
+			stream.cancel()
+			_ = g.client.ResetStream(id)
+		}
+	case relay.EventClose:
+		close(stream.writes)
+	case relay.EventReset:
+		stream.cancel()
+	}
+}
+
+func (g *localStreams) stop() {
+	g.active.Range(func(_, value any) bool {
+		value.(*localStream).cancel()
+		return true
+	})
+}
+
+func (g *localStreams) run(ctx context.Context, id uint32, stream *localStream) {
+	defer g.active.CompareAndDelete(id, stream)
+	conn, err := g.dial(ctx)
+	if err != nil {
+		defer stream.cancel()
+		if ctx.Err() == nil {
+			_ = g.client.ResetStream(id)
+		}
+		return
+	}
+	defer conn.Close()
+	defer stream.cancel()
+	if ctx.Err() != nil || g.client.Accept(id) != nil {
+		return
+	}
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopClose()
+	go func() {
+		defer stream.cancel()
+		buffer := make([]byte, chunkSize)
+		for {
+			n, err := conn.Read(buffer)
+			if ctx.Err() != nil {
+				return
+			}
+			if n > 0 && g.client.Send(id, buffer[:n]) != nil {
+				return
+			}
+			if err != nil {
+				if err == io.EOF {
+					_ = g.client.CloseStream(id)
+				} else {
+					_ = g.client.ResetStream(id)
+				}
 				return
 			}
 		}
-		if err == io.EOF {
-			_ = client.CloseStream(streamID)
-			conn.Close()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
 			return
+		case data, ok := <-stream.writes:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if _, err := conn.Write(data); err != nil {
+				if ctx.Err() == nil {
+					_ = g.client.ResetStream(id)
+				}
+				return
+			}
 		}
-		if err != nil {
-			_ = client.ResetStream(streamID)
-			conn.Close()
-			return
-		}
-	}
-}
-
-func dropStream(client *relay.Client, mu *sync.Mutex, conns map[uint32]net.Conn, streamID uint32) {
-	mu.Lock()
-	conn := conns[streamID]
-	delete(conns, streamID)
-	mu.Unlock()
-	if conn != nil {
-		conn.Close()
 	}
 }

@@ -1,0 +1,1 @@
+只修改 macos/ProxyLoopback.swift、macos/tests/ProxyLoopbackTests.swift、本批 reports/mac.md。LoopbackProxy 构造器改为 init(port: UInt16 = 0, backend: @escaping BackendFactory) throws，0 保留原来随机，非零精确绑定该端口，已占用明确中文报错含端口，不自动换端口。始终只监听 127.0.0.1。保证 stop 幂等、释放监听后可以立刻用同端口重启，避免竞争和死锁，保留 R13A 的活动连接关闭。增加固定端口冲突、停止后立即再绑定、多个监听相互独立回归测试，优先使用动态获取的回环端口。不要修改 ProxyWindow 或控制器。测试由协调者执行。

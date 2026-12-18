@@ -1,0 +1,1 @@
+仅改 npc/relay/client.go、npc/relay/stream.go、对应 Go 测试、npc/relaydemo/ 和 coordination/R13A/reports/report.md。针对现有固定 -target：增加可选手动 ACK 模式（默认维持现有自动 ACK 兼容），relaydemo 采用手动模式，后端连接成功后才 ACK，失败 RESET。清理后端 EOF/错误后 conns 记录，避免流状态无限积累（保留最近有限条关闭记录兼容 State 测试）。处理刚 RESET 后迟到 DATA/CLOSE，避免单流失败导致整个进程退出。加针对性 Go 测试。不要扩展代理目的地、重连或驻留。测试由协调者执行。

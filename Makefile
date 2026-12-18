@@ -50,6 +50,7 @@ local-inventory: snapshot-check
 .PHONY: deploy-check deploy-tests
 deploy-tests:
 	node --test cloud/deploy/*.test.mjs
+	python3 -B scripts/test-relay-deploy.py
 
 deploy-check:
 	./Cloudflare\ 管理端.command check
@@ -69,6 +70,7 @@ local-batch:
 local-acceptance:
 	$(MAKE) verify
 	$(MAKE) admin-check
+	$(MAKE) proxy-check
 	node cloud/relay/admin-client-check.mjs --window-test
 	$(MAKE) local-inventory
 	$(MAKE) local-batch
@@ -77,6 +79,32 @@ local-acceptance:
 	$(MAKE) inventory-tests
 	python3 -B scripts/test-batch-input.py
 	"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test --check-local-report --check-batch-pair
+
+.PHONY: proxy-check multi-proxy-build
+PROXY_SWIFTC = xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache"
+PROXY_SOURCES = macos/ProxyHandshake.swift macos/ProxySession.swift macos/ProxyLoopback.swift
+RELAY_SOURCES = $(PROXY_SOURCES) macos/RelayClient.swift macos/RelaySocket.swift
+PROXY_UI_SOURCES = $(RELAY_SOURCES) macos/ProxyList.swift macos/ProxyWindow.swift macos/tests/ProxyTestConfig.swift
+multi-proxy-build:
+	mkdir -p build/swift-cache
+	go build -o build/proxy-npc ./npc/relaydemo
+	$(PROXY_SWIFTC) $(PROXY_UI_SOURCES) macos/tests/ProxyListTests.swift -o build/proxy-list-tests
+	$(PROXY_SWIFTC) $(PROXY_UI_SOURCES) macos/tests/MultiProxyTests.swift -o build/multi-proxy-tests
+
+proxy-check: multi-proxy-build
+	mkdir -p build/swift-cache
+	$(PROXY_SWIFTC) macos/ProxyHandshake.swift macos/tests/ProxyHandshakeTests.swift -o build/proxy-handshake
+	build/proxy-handshake
+	$(PROXY_SWIFTC) $(PROXY_SOURCES) macos/tests/ProxySessionTests.swift -o build/proxy-session
+	build/proxy-session
+	$(PROXY_SWIFTC) $(PROXY_SOURCES) macos/tests/ProxyLoopbackTests.swift -o build/proxy-loopback
+	build/proxy-loopback
+	$(PROXY_SWIFTC) $(RELAY_SOURCES) macos/tests/RelayEndToEndTests.swift -o build/proxy-e2e
+	$(PROXY_SWIFTC) $(PROXY_UI_SOURCES) macos/tests/ProxyLifecycleTests.swift -o build/proxy-lifecycle
+	build/proxy-list-tests
+	node cloud/relay/proxy-check.mjs
+	node cloud/relay/multi-proxy-check.mjs
+	node cloud/relay/multi-mac-check.mjs
 
 .PHONY: capture-build local-capture capture-check
 capture-build: macos-preview
@@ -109,6 +137,7 @@ admin-check:
 	build/admin-audit-tests
 	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/AdminAudit.swift macos/AdminSnapshot.swift macos/AdminClient.swift macos/tests/AdminClientTests.swift -o build/admin-client-tests
 	node cloud/relay/admin-client-check.mjs
+	node cloud/relay/admin-client-check.mjs --admin-path /test/owner
 	node --test cloud/relay/admin-input.test.mjs cloud/relay/audit.test.mjs cloud/relay/relay.test.mjs
 
 .PHONY: presence-build presence-tests presence-check local-presence

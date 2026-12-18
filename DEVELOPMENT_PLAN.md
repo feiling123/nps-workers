@@ -199,3 +199,6 @@ P1～P5 对应技术设计第 6 节的五个阶段。P0 和 P6 补充工程准�
 | 2026-12-17 | P4-03、P6-03 | Herdr 三位 Pi 与 Codex | R12D 本地通过 | git 基线提交、云端 E2E 脚本入库、NPC 六平台交叉编译、部署文档；修复 -wss/-target/全角括号三处真实缺陷 | GitHub 推送与真实部署待所有者执行 | [R12D](coordination/R12D/RESULT.md) |
 | 2026-12-17 | P2-01、P6-03 | Herdr 三位 Pi 与 Codex | R12E 本地通过 | relay 错误码测试 22 项、管理窗口 401/409 呈现、设备自检脚本、发布清单 | 真实云端错误交互未测 | [R12E](coordination/R12E/RESULT.md) |
 | 2026-12-17 | P6-03、R06 | Herdr 三位 Pi 与 Codex | R12F 本地通过 | ADMIN_PATH/RELAY_PATH 双前缀防爆破、客户端完整 URL 编译注入、隧道 E2E、六平台重编 | 真实 Cloudflare 未部署 | [R12F](coordination/R12F/RESULT.md) |
+| 2026-12-18 | R06、P6-03 | Herdr 三位 Pi 与 Codex | R13A 本地通过 | 修复离线误报、启动取消、撤销清理、固定后端确认、Mac 退出导致 NPC 结束、配置测试与 Wrangler 路径。完整本地验收、NPC 竞态检测和六平台交叉编译通过 | 固定服务限制仍在，云端及跨机未验收 | [R13A](coordination/R13A/RESULT.md) |
+| 2026-12-18 | R06、P6-03 | Herdr 三位 Pi 与 Codex | R13B 本地通过 | macOS 多 NPC 独立启停，1080、1081、1082 分别回传 A、B、C，端口冲突和关闭清理通过 | 各 NPC 使用固定服务，未测真实网络 | [R13B](coordination/R13B/RESULT.md) |
+| 2026-12-18 | R06、P6-03 | Herdr 三位 Pi 与 Codex | R13C 本地通过 | 两个 Mac 会话共享一台 NPC，流号隔离、单端超时、换钥与并发管理通过，完整本地验收、Go 竞态及六平台交叉编译通过 | 同机独立进程验证，未部署到云端，未测跨机 | [R13C](coordination/R13C/RESULT.md) |

@@ -18,7 +18,7 @@ LOGDIR=build/pi/R11
 mkdir -p "$LOGDIR"
 
 command -v node >/dev/null || { echo '需要 Node.js 24+' >&2; exit 1; }
-WRANGLER=cloud/deploy/node_modules/.bin/wrangler
+WRANGLER="$ROOT/cloud/deploy/node_modules/.bin/wrangler"
 [ -x "$WRANGLER" ] || { echo '缺少 wrangler（cloud/deploy/node_modules）' >&2; exit 1; }
 [ -f cloud/relay/wrangler.jsonc ] || { echo '缺少 cloud/relay/wrangler.jsonc' >&2; exit 1; }
 
@@ -55,10 +55,16 @@ if ! "$WRANGLER" whoami >/dev/null 2>&1; then
 fi
 
 echo '部署中继 Worker…'
-(
-  cd cloud/relay
+if (
+  cd cloud/relay || exit 1
   "$WRANGLER" deploy --config wrangler.jsonc
-) 2>&1 | tee "$LOGDIR/deploy.log"
+) > "$LOGDIR/deploy.log" 2>&1; then
+  cat "$LOGDIR/deploy.log"
+else
+  status=$?
+  cat "$LOGDIR/deploy.log" >&2
+  exit "$status"
+fi
 
 URL=$(grep -oE 'https://[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev' "$LOGDIR/deploy.log" | head -1 || true)
 HOST=$(printf '%s' "$URL" | sed -E 's#https://##; s#:.*##')

@@ -1,0 +1,1 @@
+仅改 cloud/relay/room.mjs、cloud/relay/relay.test.mjs 和 coordination/R13A/reports/worker.md。按 BOARD 处理 welcome.npcOnline、OPEN 离线/未认证/过期对端返回 RESET 且不建流。已认证 Mac 主动断开时清理流并给 NPC 发 RESET，保留健康 NPC 及心跳；NPC 离开仍拆房，轮换/撤销仍立即关闭双方。不要改变身份验证。补回归测试，调整原 data waits for peer authentication 测试覆盖 RESET。不要削弱原有撤销测试。测试由协调者执行。

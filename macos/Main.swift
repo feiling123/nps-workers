@@ -107,6 +107,12 @@ final class Preview: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         shortcut.sizeToFit()
         itemButton.view = shortcut
         window.addTitlebarAccessoryViewController(itemButton)
+        let proxyShortcut = NSButton(title: "网络代理   ⌘P", target: self, action: #selector(showProxy))
+        let proxyButton = NSTitlebarAccessoryViewController()
+        proxyButton.layoutAttribute = .right
+        proxyShortcut.sizeToFit()
+        proxyButton.view = proxyShortcut
+        window.addTitlebarAccessoryViewController(proxyButton)
         window.contentView = browser
         window.minSize = NSSize(width: 380, height: 400)
         window.center()
@@ -202,6 +208,8 @@ final class Preview: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                 self.adminWindow.show(testing: true)
                 guard self.adminWindow.rows.isEmpty && !self.adminWindow.connected else { exit(1) }
                 print("PASS: management window starts disconnected")
+                guard self.proxyWindow.checkUI() else { print("FAIL: proxy window"); exit(1) }
+                print("PASS: three proxy profiles, switch, remove and window cleanup")
                 guard StatusView.checkUI() else { print("FAIL: native status view"); exit(1) }
                 print("PASS: native status report")
                 guard InventoryEditor.checkLocalUI() else { print("FAIL: native notes"); exit(1) }

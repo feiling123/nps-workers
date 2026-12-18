@@ -12,11 +12,15 @@ import (
 	"time"
 )
 
-// Config 是客户端节奏参数；生产使用 DefaultConfig：心跳 5 秒、
+// Config 是客户端参数；生产使用 DefaultConfig：心跳 5 秒、
 // 15 秒无活动判离线，衔接 R09 在线窗口。
 type Config struct {
 	Heartbeat   time.Duration
 	IdleTimeout time.Duration
+	// ManualAck 开启手动确认模式（默认 false，维持自动 ACK 兼容）：
+	// 对端发起的 OPEN 只上报事件、不自动回 ACK，由调用方在后端就绪
+	// 后 Accept（回 ACK）或 ResetStream（回 RESET）。
+	ManualAck bool
 }
 
 // DefaultConfig 返回生产节奏。
@@ -219,9 +223,47 @@ func (c *Client) ResetStream(id uint32) error {
 	return c.writeFrameLocked(Frame{StreamID: id, Flags: FlagReset})
 }
 
+// Accept 手动确认模式下接受对端发起的流：发送 ACK 并转入 active
+// （R13A 契约：固定后端连接成功后才回 ACK）。自动模式下对端流已在
+// Read 中自动确认，调用将返回错误。
+func (c *Client) Accept(id uint32) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return ErrOffline
+	}
+	if err := c.table.accept(id); err != nil {
+		return err
+	}
+	return c.writeFrameLocked(Frame{StreamID: id, Flags: FlagAck})
+}
+
+// acceptOpen 按模式登记对端发起的流（要求已持有 c.mu）：自动模式登记
+// active 并立即回 ACK；手动模式登记 pending 仅上报事件。
+func (c *Client) acceptOpen(id uint32) (Event, error) {
+	if c.cfg.ManualAck {
+		return c.table.applyOpenManual(id)
+	}
+	event, err := c.table.applyOpen(id)
+	if err == nil {
+		err = c.writeFrameLocked(Frame{StreamID: id, Flags: FlagAck})
+	}
+	return event, err
+}
+
 // Read 读取下一个事件；IdleTimeout 内无任何入站活动返回 ErrOffline。
-// 收到对端发起的 OPEN 时自动回 ACK。协议违规返回错误。
+// 自动模式收到对端发起的 OPEN 即回 ACK；手动模式（Config.ManualAck）
+// 只上报事件，由 Accept 确认。忽略已结束的流上晚到的数据和关闭帧。
 func (c *Client) Read() (Event, error) {
+	for {
+		event, err := c.readOne()
+		if err != nil || event.Kind != 0 {
+			return event, err
+		}
+	}
+}
+
+func (c *Client) readOne() (Event, error) {
 	if err := c.ws.setReadDeadline(time.Now().Add(c.cfg.IdleTimeout)); err != nil {
 		return Event{}, err
 	}
@@ -244,17 +286,33 @@ func (c *Client) Read() (Event, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	state, known := c.table.state(frame.StreamID)
+	if known && (state == StreamClosed || state == StreamReset) {
+		switch frame.Flags {
+		case FlagData, FlagClose, FlagReset, FlagAck:
+			return Event{}, nil
+		}
+	}
+	// 多个 Mac 共享同一条 NPC 链路。提前发送数据或反向确认只影响所属流。
+	if c.cfg.ManualAck && known {
+		if frame.Flags == FlagAck && state != StreamOpening {
+			return Event{}, nil
+		}
+		if frame.Flags == FlagData && state == StreamPending {
+			event, err := c.table.applyReset(frame.StreamID)
+			if err == nil {
+				err = c.writeFrameLocked(Frame{StreamID: frame.StreamID, Flags: FlagReset})
+			}
+			return event, err
+		}
+	}
 	switch frame.Flags {
 	case FlagHeartbeat:
 		return Event{Kind: EventHeartbeat}, nil
 	case FlagAck:
 		return c.table.applyAck(frame.StreamID)
 	case FlagOpen:
-		event, err := c.table.applyOpen(frame.StreamID)
-		if err == nil {
-			err = c.writeFrameLocked(Frame{StreamID: frame.StreamID, Flags: FlagAck})
-		}
-		return event, err
+		return c.acceptOpen(frame.StreamID)
 	case FlagData:
 		return c.table.applyData(frame.StreamID, frame.Payload)
 	case FlagClose:

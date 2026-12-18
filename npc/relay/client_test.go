@@ -557,3 +557,152 @@ func TestClientBareAddressDevicePath(t *testing.T) {
 		t.Fatal("DeviceID 不符")
 	}
 }
+
+// waitNoAck 断言窗口内没有 ACK 帧到达（忽略心跳等无关帧）。
+func waitNoAck(t *testing.T, frames <-chan Frame, window time.Duration) {
+	t.Helper()
+	deadline := time.After(window)
+	for {
+		select {
+		case frame := <-frames:
+			if frame.Flags == FlagAck {
+				t.Fatalf("手动模式不应自动回 ACK: %+v", frame)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// TestClientManualAck 手动确认模式：对端 OPEN 只上报事件不自动回 ACK，
+// Accept 后才回 ACK 并转 active；失败路径 ResetStream 回 RESET；刚
+// RESET 流上的迟到 DATA/CLOSE 被丢弃且链路继续可用。
+func TestClientManualAck(t *testing.T) {
+	key := []byte("manual-ack-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 3 * time.Second, ManualAck: true})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	server.send(Frame{StreamID: 9, Flags: FlagOpen})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventOpen); event.StreamID != 9 {
+		t.Fatalf("应收到对端 OPEN: %+v", event)
+	}
+	if state, ok := client.State(9); !ok || state != StreamPending {
+		t.Fatalf("待确认流应为 pending: %v %v", state, ok)
+	}
+	waitNoAck(t, server.frames, 250*time.Millisecond)
+
+	if err := client.Accept(9); err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	if ack := server.nextFrame(t, 500*time.Millisecond, FlagAck); ack.StreamID != 9 {
+		t.Fatalf("服务器应收到 ACK: %+v", ack)
+	}
+	if state, _ := client.State(9); state != StreamActive {
+		t.Fatalf("确认后应 active: %v", state)
+	}
+	server.send(Frame{StreamID: 9, Flags: FlagData, Payload: []byte("backend ready")})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventData); event.StreamID != 9 || string(event.Data) != "backend ready" {
+		t.Fatalf("确认后应收到 DATA: %+v", event)
+	}
+
+	// 失败路径：第二条流复位（对应后端拨号失败）。
+	server.send(Frame{StreamID: 10, Flags: FlagOpen})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventOpen); event.StreamID != 10 {
+		t.Fatalf("应收到第二条 OPEN: %+v", event)
+	}
+	if err := client.ResetStream(10); err != nil {
+		t.Fatalf("ResetStream: %v", err)
+	}
+	if reset := server.nextFrame(t, 500*time.Millisecond, FlagReset); reset.StreamID != 10 {
+		t.Fatalf("服务器应收到 RESET: %+v", reset)
+	}
+
+	// 一个客户端提前发送数据，不能影响另一条已确认的流。
+	server.send(Frame{StreamID: 11, Flags: FlagOpen})
+	expectEvent(t, client, 500*time.Millisecond, EventOpen)
+	server.send(Frame{StreamID: 11, Flags: FlagData, Payload: []byte("early")})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventReset); event.StreamID != 11 {
+		t.Fatalf("只应复位未确认的流: %+v", event)
+	}
+	if reset := server.nextFrame(t, 500*time.Millisecond, FlagReset); reset.StreamID != 11 {
+		t.Fatalf("错误的 RESET: %+v", reset)
+	}
+	server.send(Frame{StreamID: 9, Flags: FlagAck})
+	server.send(Frame{StreamID: 9, Flags: FlagData, Payload: []byte("ok")})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventData); event.StreamID != 9 {
+		t.Fatalf("已确认流应继续收发: %+v", event)
+	}
+
+	// 刚 RESET 后迟到 DATA/CLOSE 丢弃，心跳证明链路仍存活。
+	server.send(Frame{StreamID: 10, Flags: FlagData, Payload: []byte("late")})
+	server.send(Frame{StreamID: 10, Flags: FlagClose})
+	server.send(Frame{Flags: FlagHeartbeat})
+	expectEvent(t, client, 500*time.Millisecond, EventHeartbeat)
+}
+
+// TestClientLateFramesTolerated 自动模式同样丢弃终态流上的迟到
+// DATA/CLOSE/RESET：不报错、不中断链路（单流失败不终止进程）。
+func TestClientLateFramesTolerated(t *testing.T) {
+	key := []byte("late-frame-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+
+	server.send(Frame{StreamID: 5, Flags: FlagOpen})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventOpen); event.StreamID != 5 {
+		t.Fatalf("应收到 OPEN: %+v", event)
+	}
+	if ack := server.nextFrame(t, 500*time.Millisecond, FlagAck); ack.StreamID != 5 {
+		t.Fatalf("自动模式应回 ACK: %+v", ack)
+	}
+	server.send(Frame{StreamID: 5, Flags: FlagReset})
+	if event := expectEvent(t, client, 500*time.Millisecond, EventReset); event.StreamID != 5 {
+		t.Fatalf("应收到 RESET: %+v", event)
+	}
+	server.send(Frame{StreamID: 5, Flags: FlagData, Payload: []byte("late")})
+	server.send(Frame{StreamID: 5, Flags: FlagClose})
+	server.send(Frame{StreamID: 5, Flags: FlagReset})
+	server.send(Frame{Flags: FlagHeartbeat})
+	expectEvent(t, client, 500*time.Millisecond, EventHeartbeat)
+}
+
+// TestStreamTableTerminalHistory 终态记录只保留最近 maxTerminalRecords
+// 条：活跃流不淘汰，最旧关闭记录按 FIFO 淘汰（State 查询兼容）。
+func TestStreamTableTerminalHistory(t *testing.T) {
+	table := newStreamTable()
+	for i := 0; i < 10; i++ {
+		if err := table.markOpening(uint32(100 + i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < maxTerminalRecords+20; i++ {
+		id := uint32(1000 + i)
+		if err := table.markOpening(id); err != nil {
+			t.Fatal(err)
+		}
+		if err := table.markClosed(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := table.state(100); !ok {
+		t.Fatal("opening 流不应被淘汰")
+	}
+	if _, ok := table.state(uint32(1000 + 19)); ok {
+		t.Fatal("超出保留上限的最旧关闭记录应被淘汰")
+	}
+	if state, ok := table.state(uint32(1000 + 20)); !ok || state != StreamClosed {
+		t.Fatalf("保留窗口内最早的关闭记录应存在: %v %v", state, ok)
+	}
+	if len(table.entries) != 10+maxTerminalRecords {
+		t.Fatalf("表大小应为 10+%d，实际 %d", maxTerminalRecords, len(table.entries))
+	}
+}

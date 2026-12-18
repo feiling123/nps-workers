@@ -1,0 +1,1 @@
+只改 cloud/relay/relay.test.mjs 和 coordination/R13C/reports/report.md。按 BOARD 修改旧角色占用测试，并新增覆盖两台 Mac 在第一条 OPEN 之前均认证成功，使用相同流号，验证 NPC 收到不同流号，双方数据独立，ACK/DATA/RESET/CLOSE 还原，Mac1 断开仅复位自身，Mac2 与 NPC 存活，重连后原流迟到响应不串线。加托管模式换钥或撤销会同时关闭两台 Mac 与 NPC 测试。复用现有辅助函数，避免脆弱的顺序假设。请勿修改生产代码。

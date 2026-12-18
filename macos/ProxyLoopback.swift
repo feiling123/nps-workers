@@ -18,8 +18,6 @@ protocol TunnelConnection: AnyObject {
 /// 假后端侧与测试客户端共用。read 返回 nil 表示对端关闭、出错或超时。
 final class TCPConnection: TunnelConnection {
     fileprivate let fd: Int32
-    private let closed = NSLock()
-    private var isClosed = false
 
     /// 连接本机回环端口；连接失败抛错。
     init(port: UInt16) throws {
@@ -38,7 +36,6 @@ final class TCPConnection: TunnelConnection {
             }
         }
         guard result == 0 else {
-            Darwin.close(fd)
             throw CocoaError(.fileReadUnknown)
         }
     }
@@ -51,9 +48,7 @@ final class TCPConnection: TunnelConnection {
         setTimeout(seconds: 10)
     }
 
-    deinit {
-        if !isClosed { Darwin.close(fd) }
-    }
+    deinit { Darwin.close(fd) }
 
     /// 读取至多 max 字节；nil 表示关闭、错误或超时。
     func read(max: Int = 64 * 1024) -> Data? {
@@ -77,13 +72,9 @@ final class TCPConnection: TunnelConnection {
         return true
     }
 
-    /// 主动关闭（幂等）。
+    /// 唤醒两侧阻塞的读写。持有者全部释放后再关闭 fd，避免并发读写误用重分配的 fd。
     func close() {
-        closed.lock()
-        let already = isClosed
-        isClosed = true
-        closed.unlock()
-        if !already { Darwin.close(fd) }
+        shutdown(fd, SHUT_RDWR)
     }
 
     private func setTimeout(seconds: Int) {
@@ -93,21 +84,43 @@ final class TCPConnection: TunnelConnection {
     }
 }
 
+/// LoopbackProxy 固定端口绑定失败（R13B）：端口已被占用。不自动改用
+/// 其他端口，由调用方决定后续处理。
+enum LoopbackProxyError: Error, LocalizedError {
+    case portInUse(UInt16)
+
+    var errorDescription: String? {
+        switch self {
+        case .portInUse(let port):
+            return "回环端口 \(port) 已被占用，无法绑定本机代理监听。"
+        }
+    }
+}
+
 /// M2 本机回环代理入口：仅监听 127.0.0.1，为每个客户端连接运行
 /// ProxySession；握手得到目标后向工厂请求隧道后端（本验收用回环
 /// 假后端，忽略目标内容），随后双向转发。隧道工厂在 M5 换成 relay
-/// 客户端。本类不含任何非回环网络访问。
+/// 客户端。本类不含任何非回环网络访问。R13B：构造器可指定固定端口
+/// （0 仍为系统随机分配）；stop 等监听描述符真正释放后才返回，因此
+/// 停止后可立即用同一端口重建监听。
 final class LoopbackProxy {
     /// 隧道后端工厂：返回与目标通信的连接；nil 表示后端不可用。
     typealias BackendFactory = (ProxyHandshake.Target) -> TunnelConnection?
 
     let port: UInt16
-    private var listenFD: Int32 = -1
+    private let listener: DispatchSourceRead
+    /// 监听 fd 释放信号：cancel 处理器发出；stop 等待它以保证立即可重绑。
+    private let released: DispatchSemaphore
+    private let lifecycle = NSLock()
+    private var stopped = false
+    private var clients: [Int32: TCPConnection] = [:]
     private let backend: BackendFactory
     private let acceptQueue = DispatchQueue(label: "nps.loopback.proxy")
 
-    /// 绑定 127.0.0.1 的随机端口并开始接受连接。
-    init(backend: @escaping BackendFactory) throws {
+    /// 绑定 127.0.0.1 并开始接受连接。port 为 0 时由系统随机分配端口；
+    /// 非零时精确绑定该端口，端口已被占用时抛 LoopbackProxyError.portInUse
+    /// （报错含端口号），不自动更换端口。
+    init(port requested: UInt16 = 0, backend: @escaping BackendFactory) throws {
         self.backend = backend
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
@@ -115,7 +128,7 @@ final class LoopbackProxy {
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &value, socklen_t(MemoryLayout<Int32>.size))
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = 0
+        address.sin_port = requested == 0 ? 0 : requested.bigEndian
         address.sin_addr.s_addr = inet_addr("127.0.0.1")
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -123,7 +136,11 @@ final class LoopbackProxy {
             }
         }
         guard bound == 0, listen(fd, 16) == 0 else {
+            let reason = errno
             Darwin.close(fd)
+            if requested != 0, reason == EADDRINUSE {
+                throw LoopbackProxyError.portInUse(requested)
+            }
             throw CocoaError(.fileReadUnknown)
         }
         var accepted = sockaddr_in()
@@ -134,32 +151,52 @@ final class LoopbackProxy {
             }
         }
         let assignedPort = named == 0 ? UInt16(bigEndian: accepted.sin_port) : 0
-        guard assignedPort != 0 else {
+        guard assignedPort != 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
             Darwin.close(fd)
             throw CocoaError(.fileReadUnknown)
         }
-        listenFD = fd
         port = assignedPort
-        acceptQueue.async { [weak self] in self?.acceptLoop() }
+        let releaseSignal = DispatchSemaphore(value: 0)
+        released = releaseSignal
+        listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        listener.setEventHandler { [weak self] in self?.acceptClient(fd) }
+        listener.setCancelHandler {
+            Darwin.close(fd)
+            releaseSignal.signal()
+        }
+        listener.resume()
     }
 
     deinit { stop() }
 
-    /// 停止监听；已建立的连接由各自的读写超时与对端关闭收尾。
+    /// 同时停止监听和已建立的本机连接。幂等；等待监听描述符真正释放后才
+    /// 返回（超时兜底防死锁），因此停止后可以立即用同一端口重建监听。
     func stop() {
-        guard listenFD >= 0 else { return }
-        Darwin.close(listenFD)
-        listenFD = -1
+        lifecycle.lock()
+        guard !stopped else { lifecycle.unlock(); return }
+        stopped = true
+        let active = clients
+        clients.removeAll()
+        lifecycle.unlock()
+        listener.cancel()
+        _ = released.wait(timeout: .now() + 2)
+        for client in active.values { client.close() }
     }
 
-    private func acceptLoop() {
-        while listenFD >= 0 {
-            let clientFD = accept(listenFD, nil, nil)
-            guard clientFD >= 0 else { return }
-            DispatchQueue.global().async { [weak self] in
-                guard let self else { Darwin.close(clientFD); return }
-                self.serve(client: TCPConnection(fd: clientFD))
-            }
+    private func acceptClient(_ fd: Int32) {
+        let clientFD = accept(fd, nil, nil)
+        guard clientFD >= 0 else { return }
+        guard fcntl(clientFD, F_SETFL, 0) == 0 else { Darwin.close(clientFD); return }
+        let client = TCPConnection(fd: clientFD)
+        lifecycle.lock()
+        defer { lifecycle.unlock() }
+        guard !stopped else { return }
+        clients[clientFD] = client
+        DispatchQueue.global().async {
+            self.serve(client: client)
+            self.lifecycle.lock()
+            self.clients.removeValue(forKey: clientFD)
+            self.lifecycle.unlock()
         }
     }
 
@@ -174,7 +211,11 @@ final class LoopbackProxy {
                 let step = steps[index]
                 switch step {
                 case .write(let data):
-                    client.write(data)
+                    guard client.write(data) else { failed = true; break }
+                    // 后端可能立即推送数据，务必先写完本机握手应答。
+                    if let connection = backendConnection {
+                        startReturnPump(from: connection, to: client)
+                    }
                 case .connect(let target):
                     guard let connection = backend(target) else {
                         // 成功应答尚未发出；跳过待发步骤并改发对应协议的失败应答。
@@ -190,7 +231,6 @@ final class LoopbackProxy {
                         break
                     }
                     backendConnection = connection
-                    startReturnPump(from: connection, to: client)
                 case .relay(let data):
                     guard backendConnection?.write(data) == true else { failed = true; break }
                 case .rejected:

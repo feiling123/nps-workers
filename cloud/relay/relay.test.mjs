@@ -52,6 +52,7 @@ function channelFor(ws) {
     });
     next = () => pending.length ? Promise.resolve(pending.shift())
       : new Promise((resolve, reject) => waiters.push({resolve, reject}));
+    next.pending = () => pending.length;
     channels.set(ws, next);
   }
   return next;
@@ -107,6 +108,7 @@ async function answerChallenge(ws, fingerprint) {
   ws.send(JSON.stringify({type: 'response', response: toBase64(answer)}));
   const welcome = JSON.parse(await nextText(ws));
   assert.equal(welcome.type, 'welcome');
+  return welcome;
 }
 async function pair(mf, material) {
   await register(mf, material);
@@ -257,10 +259,14 @@ test('wrong material, unregistered devices and protocol violations fail closed',
     const earlyClosed = withTimeout(onceClose(early), 5000, 'protocol close');
     early.send(encodeFrame(1, FLAGS.DATA, new Uint8Array([1])));
     assert.equal((await earlyClosed).code, 4002);
-    // A second live connection with the same role is refused.
+    // Two live macs may share one room; a third mac connection is refused.
     const holder = await connect(mf, material.device_id, 'mac');
+    await answerChallenge(holder, material.fingerprint);
+    const second = await connect(mf, material.device_id, 'mac');
+    await answerChallenge(second, material.fingerprint);
     const busy = await mf.dispatchFetch(`${ORIGIN}/relay/${material.device_id}/mac`, {headers: {Upgrade: 'websocket'}});
     assert.equal(busy.status, 409);
+    second.close();
     holder.close();
   } finally { await mf.dispose(); }
 });
@@ -319,25 +325,91 @@ test('PAGE_TARGET proxies paths, queries, bodies and headers without following r
   } finally { await mf.dispose(); }
 });
 
-test('data waits for peer authentication', async () => {
+test('OPEN without a live peer is refused with RESET', async () => {
   const mf = makeRelay();
   try {
     const device = await syntheticDevice();
     await register(mf, device);
     const mac = await connect(mf, device.device_id, 'mac');
-    await answerChallenge(mac, device.fingerprint);
+    const welcome = await answerChallenge(mac, device.fingerprint);
+    assert.equal(welcome.role, 'mac');
+    assert.equal(welcome.npcOnline, false);
+    // Without an npc the OPEN is refused and the stream is never created.
+    mac.send(encodeFrame(1, FLAGS.OPEN));
+    const refused = await nextFrame(mac);
+    assert.equal(refused.flags, FLAGS.RESET);
+    assert.equal(refused.streamID, 1);
+    // A connected but unauthenticated npc is still not a live peer.
     const npc = await connect(mf, device.device_id, 'npc');
     mac.send(encodeFrame(1, FLAGS.OPEN));
-    mac.send(encodeFrame(1, FLAGS.DATA, new Uint8Array([1])));
-    // The heartbeat response confirms that the room processed all earlier mac messages.
-    mac.send(encodeFrame(0, FLAGS.HEARTBEAT));
-    assert.equal((await nextFrame(mac)).flags, FLAGS.HEARTBEAT);
-    const challenge = JSON.parse(await nextText(npc));
-    const proof = await hmac(fromHex(device.fingerprint), fromBase64(challenge.challenge));
-    npc.send(JSON.stringify({type:'response',response:toBase64(proof)}));
-    const next = await withTimeout(channelFor(npc)(), 3000, 'welcome');
-    assert.equal(typeof next, 'string');
-    assert.equal(JSON.parse(next).type, 'welcome');
+    const unauthed = await nextFrame(mac);
+    assert.equal(unauthed.flags, FLAGS.RESET);
+    assert.equal(unauthed.streamID, 1);
+    // Once the npc authenticated, the same stream id opens and carries data.
+    await answerChallenge(npc, device.fingerprint);
+    mac.send(encodeFrame(1, FLAGS.OPEN));
+    const opened = await nextFrame(npc);
+    assert.equal(opened.flags, FLAGS.OPEN);
+    assert.equal(opened.streamID, 1);
+    mac.send(encodeFrame(1, FLAGS.DATA, new Uint8Array([5])));
+    assert.deepEqual((await nextFrame(npc)).payload, new Uint8Array([5]));
+  } finally { await mf.dispose(); }
+});
+
+test('the mac welcome reports a live npc and streams open immediately', async () => {
+  const mf = makeRelay();
+  try {
+    const material = await syntheticDevice();
+    await register(mf, material);
+    const npc = await connect(mf, material.device_id, 'npc');
+    await answerChallenge(npc, material.fingerprint);
+    const mac = await connect(mf, material.device_id, 'mac');
+    const welcome = await answerChallenge(mac, material.fingerprint);
+    assert.equal(welcome.role, 'mac');
+    assert.equal(welcome.npcOnline, true);
+    mac.send(encodeFrame(2, FLAGS.OPEN));
+    const opened = await nextFrame(npc);
+    assert.equal(opened.flags, FLAGS.OPEN);
+    assert.equal(opened.streamID, 2);
+    mac.send(encodeFrame(2, FLAGS.DATA, new Uint8Array([9])));
+    assert.deepEqual((await nextFrame(npc)).payload, new Uint8Array([9]));
+  } finally { await mf.dispose(); }
+});
+
+test('an authenticated mac leaving resets streams but keeps the npc waiting', async () => {
+  const mf = makeRelay();
+  try {
+    const material = await syntheticDevice();
+    const {npc, mac} = await pair(mf, material);
+    for (const streamID of [11, 12]) {
+      mac.send(encodeFrame(streamID, FLAGS.OPEN));
+      assert.equal((await nextFrame(npc)).flags, FLAGS.OPEN);
+    }
+    mac.close();
+    // Every stream is reset for the npc, but the npc itself stays connected.
+    for (const streamID of [11, 12]) {
+      const reset = await nextFrame(npc, true);
+      assert.equal(reset.flags, FLAGS.RESET);
+      assert.equal(reset.streamID, streamID);
+    }
+    // The healthy npc keeps answering heartbeats while waiting for the next mac.
+    npc.send(encodeFrame(0, FLAGS.HEARTBEAT));
+    assert.equal((await nextFrame(npc)).flags, FLAGS.HEARTBEAT);
+    const next = await connect(mf, material.device_id, 'mac');
+    const welcome = await answerChallenge(next, material.fingerprint);
+    assert.equal(welcome.npcOnline, true);
+    assert.equal(welcome.firstStreamID, 13);
+    next.send(encodeFrame(11, FLAGS.OPEN));
+    assert.equal((await nextFrame(next, true)).flags, FLAGS.RESET);
+    npc.send(encodeFrame(11, FLAGS.ACK));
+    next.send(encodeFrame(13, FLAGS.OPEN));
+    const reopened = await nextFrame(npc, true);
+    assert.equal(reopened.flags, FLAGS.OPEN);
+    assert.equal(reopened.streamID, 13);
+    npc.send(encodeFrame(13, FLAGS.ACK));
+    assert.equal((await nextFrame(next, true)).streamID, 13);
+    next.send(encodeFrame(13, FLAGS.DATA, new Uint8Array([7])));
+    assert.deepEqual((await nextFrame(npc, true)).payload, new Uint8Array([7]));
   } finally { await mf.dispose(); }
 });
 
@@ -861,5 +933,229 @@ test('prefix boundaries do not absorb neighboring paths', async () => {
       assert.match(res.headers.get('content-type') || '', /text\/html/);
     }
     assert.equal((await mf.dispatchFetch(ORIGIN + '/adminpath/' + 'b'.repeat(32))).status, 404);
+  } finally { await mf.dispose(); }
+});
+
+// Two authorized macs may share one room with a single npc (R13C). The macs
+// handshake independently; stream numbers are per mac, remapped to unique
+// global ids toward the npc and restored to the local number on the way back.
+async function trio(mf, material) {
+  await register(mf, material);
+  const npc = await connect(mf, material.device_id, 'npc');
+  const mac1 = await connect(mf, material.device_id, 'mac');
+  const mac2 = await connect(mf, material.device_id, 'mac');
+  await answerChallenge(npc, material.fingerprint);
+  const welcome1 = await answerChallenge(mac1, material.fingerprint);
+  const welcome2 = await answerChallenge(mac2, material.fingerprint);
+  return {npc, mac1, mac2, welcome1, welcome2};
+}
+
+// Assert a socket stays quiet for a while: no frame, text or close event.
+async function assertSilent(ws, ms, label) {
+  // A timed-out read would leave a waiter that consumes the next real reply.
+  const next = channelFor(ws);
+  await sleep(ms);
+  assert.equal(next.pending(), 0, label);
+  assert.equal(ws.readyState, 1, label);
+}
+
+// Both macs open the same local stream id; data markers reveal which global
+// id belongs to which mac without assuming any delivery order.
+async function openPairedStreams(npc, mac1, mac2, localID) {
+  mac1.send(encodeFrame(localID, FLAGS.OPEN));
+  mac2.send(encodeFrame(localID, FLAGS.OPEN));
+  const opens = [await nextFrame(npc, true), await nextFrame(npc, true)];
+  for (const open of opens) assert.equal(open.flags, FLAGS.OPEN);
+  assert.notEqual(opens[0].streamID, opens[1].streamID, 'global stream ids must differ');
+  mac1.send(encodeFrame(localID, FLAGS.DATA, new Uint8Array([1, 1])));
+  mac2.send(encodeFrame(localID, FLAGS.DATA, new Uint8Array([2, 2])));
+  const dataFrames = [await nextFrame(npc, true), await nextFrame(npc, true)];
+  for (const frame of dataFrames) assert.equal(frame.flags, FLAGS.DATA);
+  const fromMac1 = dataFrames.find(frame => frame.payload[0] === 1);
+  const fromMac2 = dataFrames.find(frame => frame.payload[0] === 2);
+  assert.ok(fromMac1 && fromMac2, 'both macs deliver data to the npc');
+  const globals = new Set(opens.map(frame => frame.streamID));
+  assert.ok(globals.has(fromMac1.streamID) && globals.has(fromMac2.streamID), 'data travels under global ids');
+  assert.notEqual(fromMac1.streamID, fromMac2.streamID);
+  return {mac1Global: fromMac1.streamID, mac2Global: fromMac2.streamID};
+}
+
+test('two macs authenticate before the first OPEN and keep isolated streams', async () => {
+  const mf = makeRelay({RELAY_HEARTBEAT_MS: 60000, RELAY_IDLE_MS: 30000});
+  try {
+    const material = await syntheticDevice();
+    const {npc, mac1, mac2, welcome1, welcome2} = await trio(mf, material);
+    // Independent handshakes; both welcome fields stay present.
+    for (const welcome of [welcome1, welcome2]) {
+      assert.equal(welcome.role, 'mac');
+      assert.equal(welcome.npcOnline, true);
+      assert.ok(Number.isInteger(welcome.firstStreamID) && welcome.firstStreamID >= 1);
+    }
+    const {mac1Global, mac2Global} = await openPairedStreams(npc, mac1, mac2, 7);
+
+    // Npc replies reach only the owning mac, with the local number restored.
+    npc.send(encodeFrame(mac1Global, FLAGS.DATA, new Uint8Array([9, 9])));
+    const toMac1 = await nextFrame(mac1, true);
+    assert.equal(toMac1.flags, FLAGS.DATA);
+    assert.equal(toMac1.streamID, 7);
+    assert.deepEqual(toMac1.payload, new Uint8Array([9, 9]));
+    await assertSilent(mac2, 200, 'mac2 must not see mac1 data');
+
+    npc.send(encodeFrame(mac2Global, FLAGS.ACK));
+    const ackToMac2 = await nextFrame(mac2, true);
+    assert.equal(ackToMac2.flags, FLAGS.ACK);
+    assert.equal(ackToMac2.streamID, 7);
+    await assertSilent(mac1, 200, 'mac1 must not see mac2 ack');
+
+    // Mac frames travel under the npc-side global ids.
+    mac1.send(encodeFrame(7, FLAGS.ACK));
+    const ackFromMac1 = await nextFrame(npc, true);
+    assert.equal(ackFromMac1.flags, FLAGS.ACK);
+    assert.equal(ackFromMac1.streamID, mac1Global);
+    mac2.send(encodeFrame(7, FLAGS.CLOSE));
+    const closed = await nextFrame(npc, true);
+    assert.equal(closed.flags, FLAGS.CLOSE);
+    assert.equal(closed.streamID, mac2Global);
+
+    // Resetting one mac only resets that mac, with the local id restored.
+    npc.send(encodeFrame(mac1Global, FLAGS.RESET));
+    const resetToMac1 = await nextFrame(mac1, true);
+    assert.equal(resetToMac1.flags, FLAGS.RESET);
+    assert.equal(resetToMac1.streamID, 7);
+    await assertSilent(mac2, 200, 'reset must not leak to mac2');
+  } finally { await mf.dispose(); }
+});
+
+test('one mac leaving or returning never disturbs the other mac or the npc', async () => {
+  const mf = makeRelay({RELAY_HEARTBEAT_MS: 60000, RELAY_IDLE_MS: 30000});
+  try {
+    const material = await syntheticDevice();
+    const {npc, mac1, mac2} = await trio(mf, material);
+    const {mac1Global, mac2Global} = await openPairedStreams(npc, mac1, mac2, 7);
+
+    // mac1 departs: only its own stream is reset on the npc side.
+    mac1.close();
+    const reset = await nextFrame(npc, true);
+    assert.equal(reset.flags, FLAGS.RESET);
+    assert.equal(reset.streamID, mac1Global);
+    await assertSilent(mac2, 250, 'mac1 departure must not touch mac2');
+
+    // mac2 and the npc keep working on the surviving stream.
+    mac2.send(encodeFrame(7, FLAGS.DATA, new Uint8Array([5, 5])));
+    const still = await nextFrame(npc, true);
+    assert.equal(still.flags, FLAGS.DATA);
+    assert.equal(still.streamID, mac2Global);
+    npc.send(encodeFrame(mac2Global, FLAGS.DATA, new Uint8Array([6, 6])));
+    const back = await nextFrame(mac2, true);
+    assert.equal(back.flags, FLAGS.DATA);
+    assert.equal(back.streamID, 7);
+    assert.deepEqual(back.payload, new Uint8Array([6, 6]));
+    npc.send(encodeFrame(0, FLAGS.HEARTBEAT));
+    assert.equal((await nextFrame(npc)).flags, FLAGS.HEARTBEAT);
+
+    // mac1 returns: fresh handshake, a fresh global id, no reuse.
+    const mac1b = await connect(mf, material.device_id, 'mac');
+    const welcome = await answerChallenge(mac1b, material.fingerprint);
+    assert.equal(welcome.npcOnline, true);
+    mac1b.send(encodeFrame(welcome.firstStreamID, FLAGS.OPEN));
+    const reopened = await nextFrame(npc, true);
+    assert.equal(reopened.flags, FLAGS.OPEN);
+    const freshGlobal = reopened.streamID;
+    assert.ok(freshGlobal !== mac1Global && freshGlobal !== mac2Global, 'global ids must not repeat');
+
+    // A late response for the departed mac1 stream is refused for the sender
+    // and never delivered to the other sockets.
+    npc.send(encodeFrame(mac1Global, FLAGS.DATA, new Uint8Array([7, 7])));
+    const refused = await nextFrame(npc, true);
+    assert.equal(refused.flags, FLAGS.RESET);
+    assert.equal(refused.streamID, mac1Global);
+    await assertSilent(mac2, 250, 'late frames must not leak to mac2');
+    await assertSilent(mac1b, 250, 'late frames must not leak to the returning mac1');
+
+    // The returning mac1 works on its fresh stream in both directions.
+    mac1b.send(encodeFrame(welcome.firstStreamID, FLAGS.DATA, new Uint8Array([8, 8])));
+    const fresh = await nextFrame(npc, true);
+    assert.equal(fresh.flags, FLAGS.DATA);
+    assert.equal(fresh.streamID, freshGlobal);
+    npc.send(encodeFrame(freshGlobal, FLAGS.DATA, new Uint8Array([4, 4])));
+    const back1b = await nextFrame(mac1b, true);
+    assert.equal(back1b.flags, FLAGS.DATA);
+    assert.equal(back1b.streamID, welcome.firstStreamID);
+    assert.deepEqual(back1b.payload, new Uint8Array([4, 4]));
+    await assertSilent(mac2, 200, 'returning mac data must not leak to mac2');
+  } finally { await mf.dispose(); }
+});
+
+test('managed rotation closes the npc and both macs together', async () => {
+  const token = 'two-mac-rotation-'.repeat(3);
+  const mf = makeRelay({ADMIN_KEY: token});
+  try {
+    const api = management(mf, token);
+    const {body: device} = await api('POST', '', {name: 'shared device'});
+    const fingerprint = await credential(device);
+    const npc = await connect(mf, device.device_id, 'npc');
+    const mac1 = await connect(mf, device.device_id, 'mac');
+    const mac2 = await connect(mf, device.device_id, 'mac');
+    await answerChallenge(npc, fingerprint);
+    const welcome1 = await answerChallenge(mac1, fingerprint);
+    const welcome2 = await answerChallenge(mac2, fingerprint);
+    assert.equal(welcome1.npcOnline, true);
+    assert.equal(welcome2.npcOnline, true);
+    mac1.send(encodeFrame(7, FLAGS.OPEN));
+    assert.equal((await nextFrame(npc, true)).flags, FLAGS.OPEN);
+    const closing = Promise.all([onceClose(npc), onceClose(mac1), onceClose(mac2)]);
+    const {status, body: rotated} = await api('POST', '/' + device.device_id + '/rotate', undefined, 1);
+    assert.equal(status, 201);
+    assert.notEqual(rotated.device_id, device.device_id);
+    assert.equal(rotated.record_id, device.record_id);
+    for (const event of await withTimeout(closing, 3000, 'rotation closes all sides')) {
+      assert.equal(event.code, 4003);
+    }
+  } finally { await mf.dispose(); }
+});
+
+test('one idle mac frees its slot while the second mac keeps its stream', async () => {
+  const mf = makeRelay({RELAY_HEARTBEAT_MS: 100, RELAY_IDLE_MS: 500});
+  try {
+    const material = await syntheticDevice();
+    const {npc, mac1, mac2} = await trio(mf, material);
+    const {mac1Global, mac2Global} = await openPairedStreams(npc, mac1, mac2, 1);
+    const keepAlive = setInterval(() => {
+      for (const ws of [npc, mac2]) if (ws.readyState === 1) ws.send(encodeFrame(0, FLAGS.HEARTBEAT));
+    }, 80);
+    try {
+      assert.equal((await withTimeout(onceClose(mac1), 3000, 'one idle mac')).code, 4000);
+      const reset = await nextFrame(npc, true);
+      assert.equal(reset.flags, FLAGS.RESET);
+      assert.equal(reset.streamID, mac1Global);
+      const replacement = await connect(mf, material.device_id, 'mac');
+      await answerChallenge(replacement, material.fingerprint);
+      npc.send(encodeFrame(mac2Global, FLAGS.DATA, new Uint8Array([42])));
+      const reply = await nextFrame(mac2, true);
+      assert.equal(reply.streamID, 1);
+      assert.deepEqual([...reply.payload], [42]);
+    } finally { clearInterval(keepAlive); }
+  } finally { await mf.dispose(); }
+});
+
+test('a high local ID cannot exhaust the other mac and npc loss closes both', async () => {
+  const mf = makeRelay({RELAY_HEARTBEAT_MS: 60000, RELAY_IDLE_MS: 30000});
+  try {
+    const {npc, mac1, mac2} = await trio(mf, await syntheticDevice());
+    mac1.send(encodeFrame(0xffffffff, FLAGS.OPEN));
+    const first = await nextFrame(npc);
+    assert.equal(first.flags, FLAGS.OPEN);
+    mac2.send(encodeFrame(1, FLAGS.OPEN));
+    const second = await nextFrame(npc);
+    assert.equal(second.flags, FLAGS.OPEN);
+    assert.notEqual(first.streamID, second.streamID);
+    const closed = Promise.all([onceClose(mac1), onceClose(mac2)]);
+    npc.close();
+    for (const [mac, id] of [[mac1, 0xffffffff], [mac2, 1]]) {
+      const reset = await nextFrame(mac);
+      assert.equal(reset.flags, FLAGS.RESET);
+      assert.equal(reset.streamID, id);
+    }
+    for (const event of await withTimeout(closed, 3000, 'npc loss')) assert.equal(event.code, 1000);
   } finally { await mf.dispose(); }
 });

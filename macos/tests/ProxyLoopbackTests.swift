@@ -4,7 +4,8 @@ import Darwin
 /// M2 回环代理端到端测试：LoopbackProxy 监听 127.0.0.1，假后端为
 /// 回环 echo 服务器。编译需要本文件、macos/ProxyLoopback.swift、
 /// macos/ProxySession.swift 与 macos/ProxyHandshake.swift。
-/// 全程仅本机回环，不访问外部网络。
+/// 全程仅本机回环，不访问外部网络。R13B：补固定端口冲突、停止后
+/// 立即重绑同端口与多监听独立回归（端口均动态获取，不硬编码）。
 @main
 struct ProxyLoopbackTests {
     /// 测试内回环 echo 服务器（假后端）。
@@ -109,6 +110,68 @@ struct ProxyLoopbackTests {
         } catch {
             failed += 1
             print("FAIL: 回环代理启动失败：\(error)")
+        }
+
+        // R13B：固定端口、停止后立即重绑与多监听独立（端口均动态获取）。
+        do {
+            let echo = try EchoServer()
+            let first = try LoopbackProxy(backend: { _ in try? TCPConnection(port: echo.port) })
+            let fixedPort = first.port
+            let warm = try TCPConnection(port: fixedPort)
+            warm.write(Data([0x05, 0x01, 0x00]))
+            check("固定端口方法应答", warm.read(max: 16) == Data([0x05, 0x00]))
+            warm.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]))
+            check("固定端口建流应答", warm.read(max: 16)
+                  == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+            warm.write(Data("ping-fixed".utf8))
+            check("固定端口数据回环", warm.read() == Data("ping-fixed".utf8))
+            warm.close()
+
+            do {
+                _ = try LoopbackProxy(port: fixedPort, backend: { _ in nil })
+                failed += 1
+                print("FAIL: 固定端口冲突应抛错")
+            } catch let error as LoopbackProxyError {
+                check("端口冲突报错含端口号", error.localizedDescription.contains("\(fixedPort)"))
+            } catch {
+                failed += 1
+                print("FAIL: 端口冲突应抛 LoopbackProxyError")
+            }
+
+            first.stop()
+            first.stop() // 幂等
+            let rebound = try LoopbackProxy(port: fixedPort, backend: { _ in try? TCPConnection(port: echo.port) })
+            check("停止后立即重绑同端口", rebound.port == fixedPort)
+            let rebindClient = try TCPConnection(port: rebound.port)
+            rebindClient.write(Data([0x05, 0x01, 0x00]))
+            check("重绑后方法应答", rebindClient.read(max: 16) == Data([0x05, 0x00]))
+            rebindClient.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]))
+            check("重绑后建流应答", rebindClient.read(max: 16)
+                  == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+            rebindClient.write(Data("ping-rebind".utf8))
+            check("重绑后数据回环", rebindClient.read() == Data("ping-rebind".utf8))
+            rebindClient.close()
+            rebound.stop()
+
+            let echoA = try EchoServer()
+            let echoB = try EchoServer()
+            let proxyA = try LoopbackProxy(backend: { _ in try? TCPConnection(port: echoA.port) })
+            let proxyB = try LoopbackProxy(backend: { _ in try? TCPConnection(port: echoB.port) })
+            check("多监听端口互不相同", proxyA.port != proxyB.port)
+            proxyA.stop()
+            let survivor = try TCPConnection(port: proxyB.port)
+            survivor.write(Data([0x05, 0x01, 0x00]))
+            check("停 A 后 B 方法应答", survivor.read(max: 16) == Data([0x05, 0x00]))
+            survivor.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]))
+            check("停 A 后 B 建流应答", survivor.read(max: 16)
+                  == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+            survivor.write(Data("ping-multiple".utf8))
+            check("停 A 后 B 数据回环", survivor.read() == Data("ping-multiple".utf8))
+            survivor.close()
+            proxyB.stop()
+        } catch {
+            failed += 1
+            print("FAIL: 固定端口场景失败：\(error)")
         }
 
         if failed > 0 { exit(1) }

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import CryptoKit
+import Combine
 
 /// 代理运行模式：本地演示（内存回显后端）或 Cloudflare 中继（真实 WSS）。
 enum ProxyMode: String, CaseIterable, Identifiable {
@@ -12,18 +13,36 @@ enum ProxyMode: String, CaseIterable, Identifiable {
 /// 代理管理窗口的控制器：管理本机代理入口生命周期并发布状态。
 /// 本地演示走内存回显后端；Cloudflare 模式经 RelayClient（WSS）连接
 /// build.sh 配置的中继地址，设备密钥由用户输入，指纹注册经
-/// POST /register 完成。
+/// POST /register 完成。异步启动以代次（generation）防护：start/stop
+/// 各递增一次，启动中可 stop/关窗取消；迟到的回调被拒绝并清理对应
+/// 资源；中继意外断开经 setCloseHandler 通知，回主线程校验代次后复位。
 @MainActor
-final class ProxyController: ObservableObject {
+final class ProxyController: ObservableObject, Identifiable {
+    let id = UUID()
+    @Published var name = ""
+    @Published var portText = ""
+    var displayName: String {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? "未命名代理" : label
+    }
+    var requestedPort: UInt16? {
+        guard (1...5).contains(portText.utf8.count), portText.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = UInt16(portText), port > 0 else { return nil }
+        return port
+    }
     @Published var mode: ProxyMode = .demo
     @Published var keyHex = ""
     @Published private(set) var running = false
+    /// 启动中（异步握手/建监听）状态，与 running 互斥。
+    @Published private(set) var starting = false
     @Published private(set) var listenPort: UInt16 = 0
     @Published private(set) var statusText = "已停止"
     @Published private(set) var logLines: [String] = ["代理未启动。"]
 
     private var proxy: LoopbackProxy?
     private var relay: RelayClient?
+    /// 启动代次：start/stop 各递增一次，回调必须与之相等才被接受。
+    private var generation = 0
 
     /// 当前密钥派生的设备标识；密钥非法时为空。
     var deviceID: String? {
@@ -42,13 +61,16 @@ final class ProxyController: ObservableObject {
         mode == .demo || (deviceID != nil && !keyHex.isEmpty)
     }
 
+    /// 连接或运行期间禁止切换模式/编辑密钥。
+    var busy: Bool { starting || running }
+
     /// 启动本机代理入口（仅 127.0.0.1）。演示模式为内存回显；
-    /// Cloudflare 模式握手真实中继，验证成功后按流转发。
-    func start() {
-        guard !running, canStart else { return }
+    /// Cloudflare 模式握手真实中继，验证成功后按流转发；异步期间可取消。
+    func start(port: UInt16 = 0) {
+        guard !starting, !running, canStart else { return }
         if mode == .demo {
             do {
-                let proxy = try LoopbackProxy(backend: { _ in EchoTunnel() })
+                let proxy = try LoopbackProxy(port: port, backend: { _ in EchoTunnel() })
                 self.proxy = proxy
                 running = true
                 listenPort = proxy.port
@@ -56,7 +78,7 @@ final class ProxyController: ObservableObject {
                 append("已监听 127.0.0.1:\(proxy.port)（SOCKS5 · HTTP CONNECT）")
                 append("演示后端为内存回显。")
             } catch {
-                statusText = "启动失败"
+                statusText = error.localizedDescription
                 append("启动失败：\(error.localizedDescription)")
             }
             return
@@ -66,6 +88,10 @@ final class ProxyController: ObservableObject {
             append("设备密钥应为 64 位十六进制（32 字节）。")
             return
         }
+        generation += 1
+        let expected = generation
+        starting = true
+        statusText = "正在连接中继…"
         append("正在连接 \(relayEndpoint) …")
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }
@@ -73,38 +99,82 @@ final class ProxyController: ObservableObject {
                 let relay = try RelayClient(host: RelayConfig.wsHost, port: RelayConfig.wsPort,
                                             tls: RelayConfig.wsTLS, deviceID: deviceID, key: key,
                                             path: RelayConfig.wsPath)
-                let proxy = try LoopbackProxy(backend: { _ in relay.openStream() })
                 DispatchQueue.main.async {
-                    self.relay = relay
-                    self.proxy = proxy
-                    self.running = true
-                    self.listenPort = proxy.port
-                    self.statusText = "运行中 · \(RelayConfig.wsHost)\(RelayConfig.wsPath)"
-                    self.append("中继握手通过：设备 \(deviceID)")
-                    self.append("已监听 127.0.0.1:\(proxy.port)（SOCKS5 · HTTP CONNECT）")
+                    self.startDidFinish(relay: relay, port: port, deviceID: deviceID, generation: expected)
                 }
             } catch {
                 DispatchQueue.main.async {
-                    self.statusText = "中继连接失败"
-                    self.append("中继连接失败：\(error.localizedDescription)")
+                    self.startDidFail(error, generation: expected)
                 }
             }
         }
     }
 
-    /// 停止代理入口；关闭窗口时自动调用。
+    /// 主线程接受启动结果：代次不符（期间 stop/关窗）即拒绝并清理对应资源。
+    private func startDidFinish(relay: RelayClient, port: UInt16, deviceID: String, generation expected: Int) {
+        guard expected == generation, starting, !running else {
+            relay.close()
+            return
+        }
+        // 只在主线程确认启动仍然有效后才开放本机端口。
+        let proxy: LoopbackProxy
+        do {
+            proxy = try LoopbackProxy(port: port, backend: { _ in relay.openStream() })
+        } catch {
+            relay.close()
+            startDidFail(error, generation: expected)
+            return
+        }
+        self.relay = relay
+        self.proxy = proxy
+        // 成功激活后注册弱引用关闭回调；已断开时 RelayClient 也会立即通知。
+        relay.setCloseHandler { [weak self] in
+            DispatchQueue.main.async { self?.relayDidClose(generation: expected) }
+        }
+        starting = false
+        running = true
+        listenPort = proxy.port
+        statusText = "运行中 · \(RelayConfig.wsHost)\(RelayConfig.wsPath)"
+        append("中继握手通过：设备 \(deviceID)")
+        append("已监听 127.0.0.1:\(proxy.port)（SOCKS5 · HTTP CONNECT）")
+    }
+
+    /// 迟到的失败回调：代次不符时忽略，不覆盖当前状态。
+    private func startDidFail(_ error: Error, generation expected: Int) {
+        guard expected == generation, starting, !running else { return }
+        starting = false
+        statusText = error.localizedDescription
+        append("中继连接失败：\(error.localizedDescription)")
+    }
+
+    /// 中继意外断开（回调可能在任意线程）：回主线程校验代次并清理监听。
+    private func relayDidClose(generation closed: Int) {
+        guard closed == generation, starting || running else { return }
+        proxy?.stop()
+        proxy = nil
+        relay = nil
+        starting = false
+        running = false
+        listenPort = 0
+        statusText = "中继已断开"
+        append("中继连接已断开，监听已停止。")
+    }
+
+    /// 停止代理入口；启动中调用即取消本次连接（迟到回调按代次拒绝并清理）。
+    /// 关闭窗口时自动调用。
     func stop() {
-        guard running else { return }
+        guard starting || running else { return }
+        generation += 1
         proxy?.stop()
         proxy = nil
         relay?.close()
         relay = nil
+        starting = false
         running = false
+        listenPort = 0
         statusText = "已停止"
         append("已停止监听并断开中继。")
     }
-
-    func toggle() { running ? stop() : start() }
 
     /// 向部署的中继注册当前设备指纹（HMAC 校验材料）。
     func registerDevice() {
@@ -140,13 +210,14 @@ final class ProxyController: ObservableObject {
     }
 
     private func append(_ line: String) {
+        if logLines.count >= 60 { logLines.removeFirst() }
         logLines.append(line)
     }
 
     /// 64 位十六进制 → 32 字节。
     static func parseKey(_ text: String) -> Data? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count == 64, trimmed.allSatisfy({ $0.isHexDigit && !$0.isUppercase || $0.isNumber }) else {
+        guard trimmed.utf8.count == 64, trimmed.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else {
             return nil
         }
         var key = Data()
@@ -168,12 +239,14 @@ final class ProxyController: ObservableObject {
 /// 演示用内存回显隧道：实现 TunnelConnection，写入的数据稍后可回读。
 final class EchoTunnel: TunnelConnection {
     private let lock = NSLock()
+    private var closed = false
     private var buffer = Data()
     private let signal = DispatchSemaphore(value: 0)
 
     func read(max: Int) -> Data? {
         while true {
             lock.lock()
+            if closed { lock.unlock(); return nil }
             if !buffer.isEmpty {
                 let count = Swift.min(max, buffer.count)
                 let chunk = Data(buffer.prefix(count))
@@ -189,6 +262,7 @@ final class EchoTunnel: TunnelConnection {
     @discardableResult
     func write(_ data: Data) -> Bool {
         lock.lock()
+        if closed { lock.unlock(); return false }
         buffer += data
         lock.unlock()
         signal.signal()
@@ -196,6 +270,9 @@ final class EchoTunnel: TunnelConnection {
     }
 
     func close() {
+        lock.lock()
+        closed = true
+        lock.unlock()
         signal.signal()
     }
 }
@@ -204,10 +281,10 @@ final class EchoTunnel: TunnelConnection {
 /// 卡片风格（侧栏 + 留白 + 圆角卡片 + 状态点）。
 @MainActor
 final class ProxyWindow: NSObject, NSWindowDelegate {
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 520),
-                                  styleMask: [.titled, .closable, .miniaturizable],
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 870, height: 580),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
-    private let controller = ProxyController()
+    private let list = ProxyList()
 
     override init() {
         super.init()
@@ -216,8 +293,9 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.appearance = NSAppearance(named: .darkAqua)
+        window.contentMinSize = NSSize(width: 800, height: 550)
         window.center()
-        let hosting = NSHostingView(rootView: ProxyView(controller: controller))
+        let hosting = NSHostingView(rootView: ProxyView(list: list))
         hosting.autoresizingMask = [.width, .height]
         hosting.frame = window.contentView!.bounds
         window.contentView!.addSubview(hosting)
@@ -228,217 +306,224 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
-    /// 关闭窗口即停止代理（R06 语义：不留后台）。
-    func windowWillClose(_ notification: Notification) { controller.stop() }
+    /// 仅在应用自检中使用。窗口保持隐藏，不启动任何连接。
+    func checkUI() -> Bool {
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard list.items.map(\.portText) == ["1080", "1081", "1082"],
+              list.selected === list.items.first, list.runningCount == 0 else { return false }
+        list.selectedID = list.items[1].id
+        list.add()
+        guard let added = list.selected, list.items.count == 4 else { return false }
+        list.remove(added)
+        guard list.items.count == 3, list.selected === list.items.last else { return false }
+        for item in list.items { item.keyHex = String(repeating: "ab", count: 32) }
+        window.close()
+        return list.items.allSatisfy { !$0.busy && $0.keyHex.isEmpty }
+    }
+
+    /// 关闭窗口即停止代理并清空设备密钥（R06 语义：不留后台与凭证）。
+    func windowWillClose(_ notification: Notification) {
+        list.close()
+    }
 }
 
-/// 代理主界面：左侧设备侧栏 + 右侧状态卡片与控制。
 private struct ProxyView: View {
-    @ObservedObject var controller: ProxyController
-
-    private let background = Color(red: 0.09, green: 0.09, blue: 0.10)
-    private let sidebar = Color(red: 0.13, green: 0.13, blue: 0.14)
-    private let card = Color(red: 0.16, green: 0.16, blue: 0.17)
-    private let field = Color(red: 0.12, green: 0.12, blue: 0.13)
-    private let accent = Color(red: 0.18, green: 0.78, blue: 0.45)
+    @ObservedObject var list: ProxyList
 
     var body: some View {
         HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("设备")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.55))
-                    .padding(.top, 24)
-                    .padding(.horizontal, 18)
-                DeviceRow(name: controller.mode == .demo ? "本机演示" : "已配置设备",
-                          detail: controller.mode == .demo ? "内存回显后端"
-                              : (controller.deviceID?.prefix(16).appending("…") ?? "待输入密钥"),
-                          selected: true)
+            VStack(spacing: 12) {
+                HStack {
+                    Text("本机代理").font(.headline)
+                    Spacer()
+                    Text("\(list.runningCount) / \(list.items.count) 运行中")
+                        .foregroundStyle(.secondary).font(.caption)
+                }
+                .padding(.horizontal, 10)
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        LazyVStack(spacing: 5) {
+                            ForEach(list.items) { item in
+                                ProxyRow(list: list, item: item).id(item.id)
+                            }
+                        }
+                    }
+                    .onReceive(list.$selectedID.removeDuplicates()) { id in
+                        if let id { scroll.scrollTo(id) }
+                    }
+                }
+                Divider()
+                HStack {
+                    Button { list.add() } label: { Label("添加代理", systemImage: "plus") }
+                        .disabled(!list.canAdd)
+                    Spacer()
+                    Button("全部停止") { list.stopAll() }
+                        .disabled(!list.items.contains(where: { $0.busy }))
+                }
+                .padding(.horizontal, 6)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 18)
+            .frame(width: 256)
+            .background(Color.white.opacity(0.035))
+            Divider()
+            if let item = list.selected {
+                ProxyDetail(list: list, item: item).id(item.id)
+            } else {
+                VStack(spacing: 15) {
+                    Image(systemName: "network").font(.largeTitle)
+                    Text("添加一条本机代理，选择要连接的设备。")
+                    Button("添加代理") { list.add() }.buttonStyle(.borderedProminent)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .background(Color(red: 0.095, green: 0.10, blue: 0.115))
+    }
+}
+
+private struct ProxyRow: View {
+    @ObservedObject var list: ProxyList
+    @ObservedObject var item: ProxyController
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button { list.selectedID = item.id } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Circle().fill(item.running ? Color.mint : item.starting ? .orange : .gray)
+                            .frame(width: 7, height: 7)
+                        Text(item.displayName).fontWeight(.medium).lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(item.starting ? "连接中" : item.running ? "运行中" : "已停止")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Text("127.0.0.1:\(item.busy ? String(item.requestedPort ?? 0) : item.portText)")
+                        .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Button {
+                if item.busy { item.stop() }
+                else {
+                    list.selectedID = item.id
+                    list.start(item)
+                }
+            } label: {
+                Image(systemName: item.busy ? "stop.circle.fill" : "play.circle")
+                    .font(.title2).foregroundStyle(item.busy ? Color.orange : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(item.busy ? "停止 \(item.displayName)" : "选择并启动 \(item.displayName)")
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 10)
+            .fill(list.selectedID == item.id ? Color.accentColor.opacity(0.25) : .clear))
+    }
+}
+
+private struct ProxyDetail: View {
+    @ObservedObject var list: ProxyList
+    @ObservedObject var item: ProxyController
+    private func confirmRemoval() {
+        let alert = NSAlert()
+        alert.messageText = "移除 \(item.displayName)？"
+        alert.informativeText = "将停止此代理并清空这条记录的密钥。中继上的设备保持不变。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "移除")
+        if alert.runModal() == .alertSecondButtonReturn { list.remove(item) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text(item.displayName).font(.title2.bold()).lineLimit(1)
                 Spacer()
-                Text("仅本机 127.0.0.1 入口\n不修改系统代理设置\n关闭窗口即停止")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.35))
-                    .padding(18)
+                Picker("模式", selection: $item.mode) {
+                    ForEach(ProxyMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 215)
+                .disabled(item.busy)
+                Button(action: confirmRemoval) { Image(systemName: "trash") }
+                    .help("移除此本机代理")
             }
-            .frame(width: 210)
-            .background(sidebar)
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("网络代理")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundColor(.white)
-                    Spacer()
-                    Picker("模式", selection: $controller.mode) {
-                        ForEach(ProxyMode.allCases) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
+            HStack(spacing: 16) {
+                VStack(alignment: .leading) {
+                    Text("本机名称").font(.caption).foregroundStyle(.secondary)
+                    TextField("例如 NPC-A · 家庭", text: $item.name)
+                }
+                VStack(alignment: .leading) {
+                    Text("本机监听端口").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
+                        TextField("1080", text: $item.portText).frame(width: 80)
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
                 }
-                .padding(.top, 24)
-                HStack(spacing: 14) {
-                    Circle()
-                        .fill(controller.running ? accent : Color(red: 0.55, green: 0.28, blue: 0.28))
-                        .frame(width: 10, height: 10)
-                    Text(controller.statusText)
-                        .font(.system(size: 15))
-                        .foregroundColor(.white.opacity(0.85))
-                    Spacer()
+            }
+            .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
+            configuration
+            HStack(spacing: 14) {
+                Button(item.starting ? "取消连接" : item.running ? "停止代理" : "启动代理") {
+                    if item.busy { item.stop() } else { list.start(item) }
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 14).fill(card))
-                if controller.mode == .cloudflare {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("中继 \(controller.relayEndpoint) · 设备密钥（64 位十六进制）")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.45))
-                        HStack(spacing: 10) {
-                            SecureField("设备密钥", text: $controller.keyHex)
-                                .font(.system(size: 12, design: .monospaced))
-                                .textFieldStyle(PlainTextFieldStyle())
-                                .foregroundColor(.white.opacity(0.9))
-                                .padding(.horizontal, 10)
-                                .frame(height: 32)
-                                .background(RoundedRectangle(cornerRadius: 8).fill(field))
-                            Button {
-                                controller.registerDevice()
-                            } label: {
-                                Text("注册指纹")
-                                    .font(.system(size: 12))
-                            }
-                            .buttonStyle(SecondaryButtonStyle())
-                            .disabled(controller.deviceID == nil)
-                            if let deviceID = controller.deviceID {
-                                Text("设备 \(deviceID.prefix(12))…")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.4))
-                            }
-                        }
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(card))
-                }
-                HStack(spacing: 16) {
-                    MetricCard(title: "监听地址", value: controller.running ? "127.0.0.1:\(controller.listenPort)" : "—")
-                    MetricCard(title: "协议", value: "SOCKS5 · HTTP")
-                    MetricCard(title: "链路", value: controller.mode == .demo ? "本地演示" : "\(RelayConfig.wsHost)\(RelayConfig.wsPath)")
-                }
-                HStack {
+                .controlSize(.large).buttonStyle(.borderedProminent)
+                .tint(item.busy ? .orange : .accentColor)
+                .disabled(!item.busy && list.problem(for: item) != nil)
+                if item.running {
+                    let address = "127.0.0.1:\(item.listenPort)"
+                    Text(address).font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled).foregroundStyle(.mint)
                     Button {
-                        controller.toggle()
-                    } label: {
-                        Text(controller.running ? "停止代理" : "启动代理")
-                            .font(.system(size: 15, weight: .medium))
-                            .frame(width: 160, height: 36)
-                    }
-                    .buttonStyle(PillButtonStyle(active: controller.running))
-                    .disabled(!controller.canStart && !controller.running)
-                    Text(controller.running
-                         ? "curl -x socks5h://127.0.0.1:\(controller.listenPort) …"
-                         : "启动后本机应用可经此入口访问所选设备网络")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.4))
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(address, forType: .string)
+                    } label: { Image(systemName: "doc.on.doc") }.help("复制本机地址")
+                } else {
+                    let issue = list.problem(for: item)
+                    Text(issue ?? item.statusText).font(.callout)
+                        .foregroundStyle(issue == nil ? Color.secondary : .orange).lineLimit(2)
                 }
-                LogCard(lines: controller.logLines)
             }
-            .padding(.horizontal, 24)
-            .padding(.bottom, 20)
-        }
-        .background(background)
-        .frame(minWidth: 700, minHeight: 480)
-    }
-}
-
-private struct DeviceRow: View {
-    let name: String
-    let detail: String
-    let selected: Bool
-
-    var body: some View {
-        HStack(spacing: 10) {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color(red: 0.22, green: 0.22, blue: 0.24))
-                .frame(width: 30, height: 30)
-                .overlay(Text(String(name.prefix(1))).font(.system(size: 13, weight: .medium)).foregroundColor(.white.opacity(0.7)))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(.system(size: 13, weight: .medium)).foregroundColor(.white.opacity(0.9))
-                Text(detail).font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
-                    .lineLimit(1).truncationMode(.middle)
+            Divider()
+            HStack {
+                Text("连接记录").font(.headline)
+                Spacer()
+                Text("SOCKS5  /  HTTP CONNECT").font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
-        }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(selected ? Color.white.opacity(0.06) : .clear))
-        .padding(.horizontal, 10)
-    }
-}
-
-private struct MetricCard: View {
-    let title: String
-    let value: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 11)).foregroundColor(.white.opacity(0.45))
-            Text(value).font(.system(size: 14, weight: .medium)).foregroundColor(.white.opacity(0.9))
-                .lineLimit(1).truncationMode(.middle)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(red: 0.16, green: 0.16, blue: 0.17)))
-    }
-}
-
-private struct LogCard: View {
-    let lines: [String]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(lines.suffix(60).enumerated()), id: \.offset) { _, line in
-                        Text(line).font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.55))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
+                    ForEach(Array(item.logLines.reversed().enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.callout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }
                 }
-                .padding(14)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            Label("仅本机可用。关闭窗口会停止全部代理并清空密钥。", systemImage: "lock")
+                .foregroundStyle(.secondary).font(.caption)
+        }.padding(24)
+    }
+
+    private var configuration: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if item.mode == .cloudflare {
+                Text(item.relayEndpoint).font(.system(.caption, design: .monospaced))
+                    .lineLimit(1).truncationMode(.middle).help(item.relayEndpoint)
+                HStack {
+                    SecureField("粘贴此 NPC 的 64 位设备密钥", text: $item.keyHex)
+                        .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
+                    Button("旧版注册指纹") { item.registerDevice() }
+                        .disabled(item.busy || item.deviceID == nil)
+                        .help("仅用于未启用管理员密钥的旧版注册流程")
+                }
+                Text(item.deviceID.map { "设备 \($0.prefix(12))… · 仅连接 NPC 的固定服务" }
+                     ?? "使用 ⌘D 创建的设备密钥。每台 NPC 仅连接启动时指定的固定服务。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Label("本地演示", systemImage: "desktopcomputer")
+                Text("本机内存回显，不连接中继或 NPC。").foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(red: 0.12, green: 0.12, blue: 0.13)))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.white.opacity(0.06)))
-    }
-}
-
-private struct PillButtonStyle: ButtonStyle {
-    let active: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundColor(.white)
-            .background(
-                Capsule().fill(active
-                    ? Color(red: 0.55, green: 0.28, blue: 0.28)
-                    : Color(red: 0.18, green: 0.78, blue: 0.45))
-            )
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .clipShape(Capsule())
-    }
-}
-
-private struct SecondaryButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .foregroundColor(.white.opacity(0.85))
-            .padding(.horizontal, 12)
-            .frame(height: 30)
-            .background(Capsule().fill(Color.white.opacity(0.08)))
-            .opacity(configuration.isPressed ? 0.7 : 1)
-            .clipShape(Capsule())
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.055)))
     }
 }

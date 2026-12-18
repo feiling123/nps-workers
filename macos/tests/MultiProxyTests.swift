@@ -1,0 +1,128 @@
+import Foundation
+
+@main
+struct MultiProxyTests {
+    @MainActor
+    static func wait(_ label: String, until condition: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        print("FAIL: \(label)")
+        exit(1)
+    }
+
+    static func receive(_ connection: TCPConnection, _ value: Data) {
+        var bytes = Data()
+        while bytes.count < value.count, let chunk = connection.read(max: value.count - bytes.count) {
+            bytes.append(chunk)
+        }
+        precondition(bytes == value, "Incorrect proxy response")
+    }
+
+    static func connect(_ port: UInt16, socks: Bool = false) throws -> TCPConnection {
+        let connection = try TCPConnection(port: port)
+        if socks {
+            connection.write(Data([5, 1, 0]))
+            receive(connection, Data([5, 0]))
+            connection.write(Data([5, 1, 0, 1, 127, 0, 0, 1, 0, 80]))
+            receive(connection, ProxyHandshake.socks5SuccessReply())
+        } else {
+            connection.write(Data("CONNECT test.invalid:443 HTTP/1.1\r\n\r\n".utf8))
+            receive(connection, ProxyHandshake.httpSuccessReply())
+        }
+        return connection
+    }
+
+    static func ping(_ connections: [(TCPConnection, String)]) {
+        for (socket, _) in connections { precondition(socket.write(Data("ping\n".utf8))) }
+        for (socket, letter) in connections.reversed() { receive(socket, Data((letter + "\n").utf8)) }
+    }
+
+    // One client per process. Wait until both have authenticated before OPEN.
+    @MainActor static func runMac(_ tag: String, key: String) async throws {
+        let controller = ProxyController()
+        controller.mode = .cloudflare
+        controller.keyHex = key
+        controller.start()
+        try await wait("mac ready") { controller.running }
+        print("READY")
+        fflush(stdout)
+        precondition(readLine() == "OPEN")
+        let connection = try connect(controller.listenPort, socks: tag == "second")
+        defer { controller.stop() }
+        while let command = readLine() {
+            switch command {
+            case "PING":
+                let bytes = Data(("request-" + tag).utf8)
+                precondition(connection.write(bytes))
+                receive(connection, bytes)
+                print("MATCH")
+                fflush(stdout)
+            case "STOP":
+                controller.stop()
+                precondition(connection.read() == nil)
+                return
+            case "ROTATE":
+                try await wait("rotation disconnected mac") { !controller.busy }
+                precondition(connection.read() == nil && controller.listenPort == 0)
+                return
+            default: fatalError("unexpected command")
+            }
+        }
+        fatalError("lost test driver")
+    }
+
+    @MainActor static func main() async throws {
+        if CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "--client" {
+            try await runMac(CommandLine.arguments[3], key: readLine()!)
+            return
+        }
+        let keys = try JSONDecoder().decode([String].self, from: Data(readLine()!.utf8))
+        let list = ProxyList()
+        defer { list.close() }
+        let items = list.items
+        precondition(items.count == 3 && keys.count == 3)
+        if !CommandLine.arguments.contains("--example-ports") {
+            let reserved = try items.map { _ in try LoopbackProxy(backend: { _ in nil }) }
+            for (item, listener) in zip(items, reserved) { item.portText = String(listener.port) }
+            reserved.forEach { $0.stop() }
+        }
+        for (item, key) in zip(items, keys) {
+            item.keyHex = key
+            list.start(item)
+        }
+        list.add()
+        let duplicate = list.items.last!
+        duplicate.keyHex = keys[0]
+        precondition(list.problem(for: duplicate)?.contains("设备") == true)
+        list.start(duplicate)
+        precondition(!duplicate.busy)
+        list.remove(duplicate)
+        try await wait("three active proxies") { list.runningCount == 3 }
+        for item in items {
+            precondition(item.listenPort == item.requestedPort)
+            print("PASS: \(item.name) 127.0.0.1:\(item.listenPort)")
+        }
+        let a = try connect(items[0].listenPort)
+        let b = try connect(items[1].listenPort, socks: true)
+        let c = try connect(items[2].listenPort)
+        ping([(a,"A"), (b,"B"), (c,"C")])
+        items[0].stop()
+        precondition(a.read() == nil && list.runningCount == 2)
+        ping([(b,"B"), (c,"C")])
+        print("REVOKE_B")
+        fflush(stdout)
+        try await wait("B revoked") { !items[1].busy }
+        precondition(b.read() == nil && list.runningCount == 1)
+        ping([(c,"C")])
+        list.start(items[0])
+        try await wait("A restarted") { items[0].running }
+        let again = try connect(items[0].listenPort, socks: true)
+        ping([(again,"A"), (c,"C")])
+        list.close()
+        precondition(again.read() == nil && c.read() == nil)
+        precondition(items.allSatisfy { !$0.busy && $0.keyHex.isEmpty })
+        print("PASS: isolated traffic, stop A, revoke B, restart A, close all")
+    }
+}

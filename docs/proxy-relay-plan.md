@@ -73,6 +73,14 @@ ToS 适用性（路径 A 的硬前置）、DO 计费与吞吐上限、凭证存�
 
 ## 8. 当前状态
 
+R13A 将回环联调纳入 `make proxy-check`。Mac 握手读取 `npcOnline` 和 `firstStreamID`，每次开启代理时使用新的一段流编号。固定后端连接成功后 NPC 回复 ACK，失败回复 RESET。Mac 主动离开会结束本次流并保留健康的前台 NPC。撤销、轮换及 NPC 离开仍关闭所有连接。三端需同步升级。当前仅验证固定服务，按请求目标访问设备网络、真实云端联调及吞吐实测仍待完成。
+
+R13B 支持在同一个窗口独立启停多条回环监听，每条绑定一台已授权设备。R13C 在一个房间内保留一条 NPC 连接和两条独立的 Mac 连接。每个 Mac 的流号独立。中继按连接和本地流号查找 NPC 侧唯一编号，响应只回到原连接。单个 Mac 超时或退出只清理自己的流，NPC 掉线会清理所有映射。NPC 并行连接同一固定服务，写入队列满时只复位对应的流。客户端仍共享一条 NPC 上行链路和带宽。
+
+`GOPROXY=off make proxy-check` 默认用系统临时端口避免占用已有监听。在本机 1080 至 1082 空闲时，可在完成构建后运行 `node cloud/relay/multi-proxy-check.mjs --example-ports` 复验默认配置。双客户端场景使用本机两个独立 Swift 进程。并发管理测试在 `make admin-check` 中执行。
+
+### 早期里程碑记录
+
 - M1 完成：`macos/ProxyHandshake.swift` + `macos/tests/ProxyHandshakeTests.swift`（SOCKS5 问候/请求、HTTP CONNECT 解析与应答构造，纯 Foundation，无网络无 UI，28 项测试）。测试命令与日志见 `build/pi/mac/proxy-handshake.log`。
 - M2 完成：`macos/ProxySession.swift`、`macos/ProxyLoopback.swift` + 测试（状态机与回环入口，20 项测试，日志 `build/pi/mac/R11-proxy-*.log`）。
 - M3/M4 完成：见 coordination/R11/reports/（含 report 握手适配记录）。M4 握手已统一到 M3 的 JSON 文本协议，HMAC 密钥为 SHA256(设备密钥) 全 32 字节（即注册指纹）。

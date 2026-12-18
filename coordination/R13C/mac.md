@@ -1,0 +1,1 @@
+只修改 macos/tests/AdminClientTests.swift 与 coordination/R13C/reports/mac.md。原 exercise 结尾校验历史之后新增两独立 AdminClient 的并发管理测试，沿用临时服务器。用 async let 真并发，覆盖同一版本同时改名恰一成功一 stale、不同设备同时修改各自成功、同时轮换与删除同设备只能一个成功（另一方 missing 或 stale，轮换在原测试已模拟丢包一次）。核对最终状态和版本，清空测试设备。注意 admin-client-check.mjs 的约束，不改生产代码。

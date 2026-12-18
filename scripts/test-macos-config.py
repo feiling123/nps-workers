@@ -28,10 +28,25 @@ with tempfile.TemporaryDirectory() as folder:
         {"RELAY_HOST": "256.1.2.3"}, {"RELAY_HOST": "bad..host"},
         {"RELAY_PORT": "0"}, {"RELAY_PORT": "65536"}, {"RELAY_PORT": "4MARKER"},
         {"RELAY_TLS": "MARKER"}, {"RELAY_HOST": "example.invalid", "RELAY_TLS": "false"},
+        {"RELAY_ADMIN_URL": "http://example.invalid/admin"},
+        {"RELAY_WS_URL": "ws://example.invalid/relay"},
+        {"RELAY_WS_URL": "https://example.invalid/relay"},
+        {"RELAY_ADMIN_URL": "https://example.invalid/a//b"},
+        {"RELAY_WS_URL": "wss://example.invalid/a?b"},
     ]:
         test = run(**invalid)
         assert test.returncode == 1 and "RELAY_" in test.stderr and "MARKER" not in test.stderr
         assert not config.exists()
+
+    def check(args, admin, ws):
+        assert run(**args).returncode == 73, args
+        contents = config.read_text()
+        for prefix, (host, port, tls, path) in (("admin", admin), ("ws", ws)):
+            assert f'static let {prefix}Host = "{host}"' in contents
+            assert f'static let {prefix}Port: UInt16 = {port}\n' in contents
+            assert f'static let {prefix}TLS = {tls}' in contents
+            assert f'static let {prefix}Path = "{path}"' in contents
+        assert contents.rstrip().endswith('}')
 
     for args, host, port, tls in [
         ({}, "127.0.0.1", 443, "false"),
@@ -39,10 +54,13 @@ with tempfile.TemporaryDirectory() as folder:
         ({"RELAY_HOST": "localhost", "RELAY_PORT": "1"}, "localhost", 1, "false"),
         ({"RELAY_HOST": "::1", "RELAY_TLS": "true"}, "::1", 443, "true"),
     ]:
-        assert run(**args).returncode == 73, args
-        contents = config.read_text()
-        assert f'static let host = "{host}"' in contents
-        assert f'static let port: UInt16 = {port}' in contents
-        assert f'static let tls = {tls}' in contents
-        assert contents.rstrip().endswith('}')
-print("PASS: macOS configuration generation and invalid input handling (13 cases)")
+        check(args, (host, port, tls, "/admin"), (host, port, tls, "/relay"))
+
+    admin = ("admin.invalid", 8443, "true", "/owner/api")
+    ws = ("::1", 80, "false", "/tunnel")
+    a = {"RELAY_ADMIN_URL": "https://admin.invalid:8443/owner/api/"}
+    w = {"RELAY_WS_URL": "ws://[::1]/tunnel/"}
+    check(a, admin, ("127.0.0.1", 443, "false", "/relay"))
+    check(w, ("127.0.0.1", 443, "false", "/admin"), ws)
+    check({**a, **w}, admin, ws)
+print("PASS: macOS configuration defaults, independent overrides and invalid inputs")
