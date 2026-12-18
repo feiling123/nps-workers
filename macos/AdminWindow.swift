@@ -25,6 +25,9 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var pendingAutoStart: [String: UInt16] = [:]
     /// R12M：代理页未建条目时的端口草稿（留空默认 1080）。
     @Published var draftPort = ""
+    /// R12N：未建条目时的代理认证草稿（首次启动时带入条目）。
+    @Published var draftUser = ""
+    @Published var draftPass = ""
     /// R12J：设备密钥存取（演示/自检路径为内存版，不触真实钥匙串）。
     let keyStore: DeviceKeyStoring
     @Published private(set) var rows: [AdminSnapshot.Device] = []
@@ -107,6 +110,9 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             list.add()
             guard let added = list.items.last else { return }
             item = added
+            // R12N：新建条目带入首启前配置的认证草稿。
+            item.username = draftUser
+            item.password = draftPass
         }
         item.keyHex = key
         item.portText = String(port)
@@ -1115,6 +1121,14 @@ private struct DeviceProxyCard: View {
                 Text("留空默认 1080").font(.caption2).foregroundStyle(.secondary)
             }
         }
+        formRow("用户名") {
+            TextField("可选，留空即无鉴权", text: $model.draftUser)
+                .textFieldStyle(.roundedBorder).frame(width: 160)
+        }
+        formRow("密码") {
+            SecureField("可选", text: $model.draftPass)
+                .textFieldStyle(.roundedBorder).frame(width: 160)
+        }
         HStack(spacing: 12) {
             if storedKey != nil {
                 Button("启动") { beginStart() }.buttonStyle(.borderedProminent)
@@ -1144,6 +1158,9 @@ private struct DeviceProxyCard: View {
         list.add()
         guard let item = list.items.last else { return }
         item.keyHex = storedKey ?? ""
+        // R12N：首启前配置的认证草稿随条目带入。
+        item.username = model.draftUser
+        item.password = model.draftPass
         list.start(item)
     }
 

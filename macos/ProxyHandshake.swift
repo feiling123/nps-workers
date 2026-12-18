@@ -70,6 +70,9 @@ enum ProxyHandshake {
         case greetingUserPassword(consumed: Int)
         /// 得到隧道目标
         case connect(target: Target, consumed: Int)
+        /// R12N：绝对 URI 普通请求（浏览器对 http:// 站点的代理行为）。
+        /// head 为改写后的首字节（源形式请求行 + 剩余头，已剥离逐跳 Proxy 头）。
+        case forwarded(target: Target, head: Data, consumed: Int)
         /// 拒绝并说明原因
         case rejected(ProxyHandshakeError)
     }
@@ -182,6 +185,84 @@ enum ProxyHandshake {
         let port = Int(portText) ?? 0
         guard (1...65535).contains(port) else { return .rejected(.badPort(portText)) }
         return .connect(target: .tcp(host: host, port: port), consumed: terminator)
+    }
+
+    // MARK: R12N：绝对 URI 形式的普通 HTTP 请求
+
+    /// 解析 `GET http://host[:port]/path HTTP/1.1` 形式的绝对 URI 请求：
+    /// 提取目标（端口缺省 80），把请求行改写为源形式，并从转发的头里剥
+    /// 离逐跳 Proxy 头（Proxy-Authorization/Proxy-Connection/
+    /// Proxy-Authenticate）。鉴权校验复用 basicAuthorizationMismatch
+    /// （原始头块在校验时仍在缓冲区里）。
+    static func httpAbsolute(_ data: Data) -> Verdict {
+        let bytes = Array(data)
+        guard bytes.count <= maxHttpHeaderBytes else { return .rejected(.headerTooLarge(bytes.count)) }
+        guard let terminator = firstCRLFCRLF(in: bytes) else { return .needMore }
+        let head = String(decoding: bytes[0..<terminator], as: UTF8.self)
+        guard let firstLineEnd = head.firstIndex(of: "\r\n") else { return .rejected(.malformed) }
+        let line = String(head[..<firstLineEnd])
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count == 3 else { return .rejected(.malformed) }
+        let method = String(parts[0]).uppercased()
+        let version = String(parts[2])
+        guard version == "HTTP/1.1" || version == "HTTP/1.0" else { return .rejected(.malformed) }
+        guard let schemeEnd = parts[1].firstIndex(of: ":"),
+              String(parts[1][..<schemeEnd]).lowercased() == "http" else {
+            return .rejected(.notConnectMethod(method))
+        }
+        let afterScheme = parts[1].index(after: schemeEnd)
+        guard parts[1][afterScheme...].hasPrefix("//") else { return .rejected(.malformed) }
+        let uriRest = parts[1][parts[1].index(afterScheme, offsetBy: 2)...]
+        let authorityAndPath = String(uriRest)
+        guard !authorityAndPath.isEmpty else { return .rejected(.emptyHost) }
+        // authority 与 path 分界：第一个 '/'（IPv6 方括号内不含 '/'）；
+        // 无斜杠（如 `GET http://a.b HTTP/1.1`）视为根路径。
+        let authority: String
+        let origin: String
+        if let slash = authorityAndPath.firstIndex(of: "/") {
+            authority = String(authorityAndPath[..<slash])
+            origin = String(authorityAndPath[slash...])
+        } else {
+            authority = authorityAndPath
+            origin = "/"
+        }
+        guard !authority.isEmpty else { return .rejected(.emptyHost) }
+        let host: String
+        let portText: String
+        if authority.hasPrefix("[") {
+            guard let close = authority.firstIndex(of: "]") else { return .rejected(.malformed) }
+            host = String(authority[authority.index(after: authority.startIndex)..<close])
+            let remainder = String(authority[authority.index(after: close)...])
+            if remainder.isEmpty { portText = "80" }
+            else if remainder.hasPrefix(":") { portText = String(remainder.dropFirst()) }
+            else { return .rejected(.malformed) }
+        } else {
+            guard !authority.contains("["), !authority.contains("]") else { return .rejected(.malformed) }
+            if let separator = authority.firstIndex(of: ":") {
+                host = String(authority[..<separator])
+                portText = String(authority[authority.index(after: separator)...])
+            } else {
+                host = authority
+                portText = "80"
+            }
+        }
+        guard !host.isEmpty, !host.contains(" ") else { return .rejected(.emptyHost) }
+        guard !portText.isEmpty, portText.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+            return .rejected(.badPort(portText.isEmpty ? "空" : portText))
+        }
+        let port = Int(portText) ?? 0
+        guard (1...65535).contains(port) else { return .rejected(.badPort(portText)) }
+        // 改写头：源形式请求行 + 原样保留的非 Proxy 头。
+        var filtered = "\(method) \(origin) \(version)\r\n"
+        let headerBlock = head[firstLineEnd...]
+        for rawLine in headerBlock.split(separator: "\r\n", omittingEmptySubsequences: true) {
+            let lower = rawLine.lowercased()
+            if lower.hasPrefix("proxy-authorization:") || lower.hasPrefix("proxy-connection:")
+                || lower.hasPrefix("proxy-authenticate:") { continue }
+            filtered += rawLine + "\r\n"
+        }
+        filtered += "\r\n"
+        return .forwarded(target: .tcp(host: host, port: port), head: Data(filtered.utf8), consumed: terminator)
     }
 
     // MARK: R12J：RFC1929 用户名/密码子协商

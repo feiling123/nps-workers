@@ -63,7 +63,7 @@ final class ProxySession {
                     steps.append(.write(ProxyHandshake.socks5MethodRejectReply()))
                     steps.append(.rejected(error))
                     return steps
-                case .connect:
+                case .connect, .forwarded:
                     steps.append(.rejected(.malformed))
                     return steps
                 }
@@ -104,7 +104,7 @@ final class ProxySession {
                     steps.append(.write(ProxyHandshake.socks5FailureReply()))
                     steps.append(.rejected(error))
                     return steps
-                case .greetingAccepted, .greetingUserPassword:
+                case .greetingAccepted, .greetingUserPassword, .forwarded:
                     steps.append(.rejected(.malformed))
                     return steps
                 }
@@ -130,11 +130,42 @@ final class ProxySession {
                         steps.append(.relay(buffer))
                         buffer.removeAll()
                     }
+                case .rejected(.notConnectMethod):
+                    // R12N：非 CONNECT 的绝对 URI 请求（浏览器对 http:// 站点的
+                    // 行为）——改写为源形式后直接经隧道转发，无握手应答。
+                    switch ProxyHandshake.httpAbsolute(buffer) {
+                    case .needMore:
+                        return steps
+                    case .forwarded(let target, let head, let consumed):
+                        if let expected = credentials,
+                           ProxyHandshake.basicAuthorizationMismatch(buffer.subdata(in: 0..<consumed),
+                                                                     user: expected.user, password: expected.password) {
+                            buffer.removeFirst(consumed)
+                            steps.append(.write(ProxyHandshake.httpAuthRequiredReply()))
+                            steps.append(.rejected(.proxyUnauthorized))
+                            return steps
+                        }
+                        buffer.removeFirst(consumed)
+                        steps.append(.connect(target: target))
+                        steps.append(.relay(head))
+                        phase = .relay
+                        if !buffer.isEmpty {
+                            steps.append(.relay(buffer))
+                            buffer.removeAll()
+                        }
+                    case .rejected(let error):
+                        steps.append(.write(ProxyHandshake.httpFailureReply()))
+                        steps.append(.rejected(error))
+                        return steps
+                    case .connect, .greetingAccepted, .greetingUserPassword:
+                        steps.append(.rejected(.malformed))
+                        return steps
+                    }
                 case .rejected(let error):
                     steps.append(.write(ProxyHandshake.httpFailureReply()))
                     steps.append(.rejected(error))
                     return steps
-                case .greetingAccepted, .greetingUserPassword:
+                case .greetingAccepted, .greetingUserPassword, .forwarded:
                     steps.append(.rejected(.malformed))
                     return steps
                 }

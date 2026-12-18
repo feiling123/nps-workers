@@ -267,6 +267,9 @@ final class LoopbackProxy {
                            pending == ProxyHandshake.httpSuccessReply() {
                             httpFailure = true
                             index += 1
+                        } else if index + 1 < steps.count, case .relay = steps[index + 1] {
+                            // R12N：绝对 URI 转发流（connect 后首步为 relay）也是 HTTP 会话。
+                            httpFailure = true
                         }
                         client.write(httpFailure ? ProxyHandshake.httpFailureReply()
                                                  : ProxyHandshake.socks5FailureReply())

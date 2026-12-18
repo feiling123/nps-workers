@@ -84,6 +84,54 @@ struct ProxyHandshakeTests {
         check("HTTP 拒绝应答文本", String(decoding: ProxyHandshake.httpFailureReply(), as: UTF8.self)
               == "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
 
+        // R12N：绝对 URI 普通请求（浏览器对 http:// 站点的代理行为）。
+        let abs = Data("GET http://192.168.1.10:8080/console/index.html?q=1 HTTP/1.1\r\nHost: 192.168.1.10:8080\r\nProxy-Authorization: Basic dXNlcjpwYXNz\r\nProxy-Connection: keep-alive\r\nUser-Agent: test\r\n\r\n".utf8)
+        if case .forwarded(let target, let head, let consumed) = ProxyHandshake.httpAbsolute(abs) {
+            check("绝对 URI 目标", target == .tcp(host: "192.168.1.10", port: 8080))
+            check("绝对 URI consumed 到头尾", consumed == abs.count)
+            let text = String(decoding: head, as: UTF8.self)
+            check("改写为源形式请求行", text.hasPrefix("GET /console/index.html?q=1 HTTP/1.1\r\n"))
+            check("剥离 Proxy-Authorization", !text.lowercased().contains("proxy-authorization"))
+            check("剥离 Proxy-Connection", !text.lowercased().contains("proxy-connection"))
+            check("保留普通头", text.contains("Host: 192.168.1.10:8080") && text.contains("User-Agent: test"))
+            check("头块以空行收尾", text.hasSuffix("\r\n\r\n"))
+        } else {
+            check("绝对 URI 解析", false)
+        }
+        check("绝对 URI 缺省端口 80", {
+            if case .forwarded(let t, _, _)? = Optional(ProxyHandshake.httpAbsolute(Data("POST http://nas.local/api HTTP/1.1\r\n\r\n".utf8))) {
+                return t == .tcp(host: "nas.local", port: 80)
+            }
+            return false
+        }())
+        check("绝对 URI IPv6", {
+            if case .forwarded(let t, _, _)? = Optional(ProxyHandshake.httpAbsolute(Data("GET http://[::1]:9000/x HTTP/1.1\r\n\r\n".utf8))) {
+                return t == .tcp(host: "::1", port: 9000)
+            }
+            return false
+        }())
+        check("绝对 URI 根路径", {
+            if case .forwarded(let t, let h, _)? = Optional(ProxyHandshake.httpAbsolute(Data("GET http://a.b HTTP/1.1\r\n\r\n".utf8))) {
+                return t == .tcp(host: "a.b", port: 80)
+                    && String(decoding: h, as: UTF8.self).hasPrefix("GET / HTTP/1.1\r\n")
+            }
+            return false
+        }())
+        check("绝对 URI 头不完整等待", ProxyHandshake.httpAbsolute(Data("GET http://a.b/x HTTP/1.1\r\n".utf8)) == .needMore)
+        reject("https 绝对 URI 拒绝", ProxyHandshake.httpAbsolute(Data("GET https://a.b/x HTTP/1.1\r\n\r\n".utf8)),
+               .notConnectMethod("GET"))
+        reject("相对 URI 拒绝", ProxyHandshake.httpAbsolute(Data("GET /x HTTP/1.1\r\n\r\n".utf8)),
+               .notConnectMethod("GET"))
+        check("无斜杠视为根路径", {
+            if case .forwarded(let t, let h, _)? = Optional(ProxyHandshake.httpAbsolute(Data("GET http://a.b HTTP/1.1\r\n\r\n".utf8))) {
+                return t == .tcp(host: "a.b", port: 80)
+                    && String(decoding: h, as: UTF8.self).hasPrefix("GET / HTTP/1.1\r\n")
+            }
+            return false
+        }())
+        reject("绝对 URI 端口非数字拒绝", ProxyHandshake.httpAbsolute(Data("GET http://a.b:zz/x HTTP/1.1\r\n\r\n".utf8)),
+               .badPort("zz"))
+
         if failed > 0 { exit(1) }
         print("PASS: proxy handshake socks5 and http connect (\(passed) checks)")
     }
