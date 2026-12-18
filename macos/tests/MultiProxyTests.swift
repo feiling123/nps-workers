@@ -112,12 +112,18 @@ struct MultiProxyTests {
             precondition(item.listenPort == item.requestedPort)
             print("PASS: \(item.name) 127.0.0.1:\(item.listenPort)")
         }
+        // R12J：同步点——等外部驱动探活三个监听后才继续内部流程。
+        print("EXTERNAL_PROBE_READY")
+        fflush(stdout)
+        precondition(readLine() == "EXTERNAL_DONE")
         let a = try connect(items[0].listenPort, backend: backendA)
         let b = try connect(items[1].listenPort, backend: backendB, socks: true)
         let c = try connect(items[2].listenPort, backend: backendC)
         ping([(a,"A"), (b,"B"), (c,"C")])
         items[0].stop()
         precondition(a.read() == nil && list.runningCount == 2)
+        print("A_STOPPED")
+        fflush(stdout)
         ping([(b,"B"), (c,"C")])
         print("REVOKE_B")
         fflush(stdout)
@@ -128,6 +134,10 @@ struct MultiProxyTests {
         try await wait("A restarted") { items[0].running }
         let again = try connect(items[0].listenPort, backend: backendA, socks: true)
         ping([(again,"A"), (c,"C")])
+        // R12J：同步点——同端口重启后等外部驱动验证再收尾。
+        print("A_RESTARTED")
+        fflush(stdout)
+        precondition(readLine() == "EXTERNAL_DONE")
         list.close()
         precondition(again.read() == nil && c.read() == nil)
         precondition(items.allSatisfy { !$0.busy && $0.keyHex.isEmpty })

@@ -150,7 +150,8 @@ try {
     ...(examplePorts ? ['--example-ports'] : [])],
     {stdio:['pipe','pipe','inherit'], timeout:90000});
   const clientExit = once(client, 'exit');
-  client.stdin.end(JSON.stringify(devices.map(device => device.key)) + '\n');
+  // stdin 保持打开：测试在同步点读取 EXTERNAL_DONE 命令（R12J 同步协议）。
+  client.stdin.write(JSON.stringify(devices.map(device => device.key)) + '\n');
   let revoked = false;
   let proxyPort = 0;
   const echo = (line) => {
@@ -161,16 +162,27 @@ try {
   for await (const line of createInterface({input:client.stdout})) {
     echo(line);
     const announced = /^PASS: .* 127\.0\.0\.1:(\d+)$/.exec(line);
-    if (announced && !proxyPort) {
-      // The first announced listener belongs to A: verify it carries traffic
-      // from outside the Swift process before it gets stopped.
-      proxyPort = Number(announced[1]);
+    if (announced && !proxyPort) proxyPort = Number(announced[1]);
+    // 同步点：三个监听就绪，外部探活后才继续内部流程。
+    if (line === 'EXTERNAL_PROBE_READY') {
+      assert.ok(proxyPort, 'A proxy port observed');
       await externalPing(proxyPort, backends[0].address().port, 'A', false);
+      client.stdin.write('EXTERNAL_DONE\n');
+      continue;
+    }
+    // A 停止：监听必须已关闭（无竞态：先停后打印）。
+    if (line === 'A_STOPPED') {
+      assert.ok(await waitForPort(proxyPort, false), 'A listener closed after stop');
+      continue;
+    }
+    // 同步点：同端口重启完成，外部验证后收尾。
+    if (line === 'A_RESTARTED') {
+      assert.ok(await waitForPort(proxyPort, true), 'A listener reopened on the same port');
+      await externalPing(proxyPort, backends[0].address().port, 'A', true);
+      client.stdin.write('EXTERNAL_DONE\n');
       continue;
     }
     if (line === 'REVOKE_B' && !revoked) {
-      // A is stopped before REVOKE_B: its listener must be closed by now.
-      assert.ok(await waitForPort(proxyPort, false), 'A listener closed after stop');
       const rows = await listDevices();
       const row = rows.find(entry => entry.device_id === devices[1].device_id);
       assert.ok(row, 'device B listed');
@@ -179,11 +191,9 @@ try {
       });
       assert.equal(result.status, 204, 'delete device B');
       revoked = true;
-      // After the restart the same port accepts and carries traffic again.
-      assert.ok(await waitForPort(proxyPort, true), 'A listener reopened on the same port');
-      await externalPing(proxyPort, backends[0].address().port, 'A', true);
     }
   }
+  client.stdin.end();
   assert.deepEqual(await clientExit, [0, null], 'multi-proxy-tests exit');
   assert.ok(revoked, 'REVOKE_B observed');
   assert.ok(proxyPort, 'A proxy port observed');
