@@ -26,26 +26,15 @@ worker-check:
 macos-preview: preview
 	sh macos/build.sh
 
-verify: check worker-check snapshot-check deploy-tests
-	sh macos/test-store.sh
+# R12K：离线功能（笔记、状态报告、采集、监测、离线清单）全删；verify 不再执行其
+# 检查链。保留 release-check、account-test、文档断言与 App 构建（代理/管理/钥匙串）。
+verify: check worker-check deploy-tests
 	node --test scripts/account-test.mjs
 	grep -Fq '云端中继尚未验收' docs/release-readiness.md
 	grep -Fq '云端中继尚未验收' README.md
-	python3 -B scripts/test-macos-config.py
 	sh macos/build.sh
 	python3 -B scripts/release-check.py > build/preview.sha256
 	python3 -B scripts/release-check.py --verify < build/preview.sha256
-
-.PHONY: snapshot-check local-inventory
-snapshot-check:
-	mkdir -p build/swift-cache
-	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/StatusSnapshot.swift macos/tests/SnapshotTests.swift -o build/snapshot-tests
-	build/snapshot-tests
-
-local-inventory: snapshot-check
-	go run ./npc/report > build/observation.json
-	node cloud/local/check.mjs
-	build/snapshot-tests build/status-report.json
 
 .PHONY: deploy-check deploy-tests
 deploy-tests:
@@ -55,30 +44,23 @@ deploy-tests:
 deploy-check:
 	./Cloudflare\ 管理端.command check
 
-.PHONY: local-batch
-local-batch:
-	mkdir -p build/swift-cache
-	go build -o build/offline-report ./npc/report
-	python3 -B scripts/batch-input.py build/offline-report > build/batch-input.json.tmp
-	mv build/batch-input.json.tmp build/batch-input.json
-	node cloud/local/check.mjs --batch
-	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/StatusSnapshot.swift macos/tests/BatchTests.swift -o build/batch-tests
-	build/batch-tests build/batch-input.json build/batch-output.json
-	python3 -B scripts/check-batch-errors.py
-
-.PHONY: local-acceptance
+.PHONY: local-acceptance cloud-e2e-build
+# R12K：验收链缩为 verify + admin-check + window/proxy 检查 + cloud-e2e 构建段。
 local-acceptance:
 	$(MAKE) verify
 	$(MAKE) admin-check
 	$(MAKE) proxy-check
 	node cloud/relay/admin-client-check.mjs --window-test
-	$(MAKE) local-inventory
-	$(MAKE) local-batch
-	$(MAKE) capture-tests
-	$(MAKE) presence-tests
-	$(MAKE) inventory-tests
-	python3 -B scripts/test-batch-input.py
-	"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test --check-local-report --check-batch-pair
+	$(MAKE) cloud-e2e-build
+
+# scripts/cloud-e2e.sh 的构建段：产出真实云端验收用的本机测试件，不发起任何请求。
+cloud-e2e-build:
+	mkdir -p build/cloud-e2e build/swift-cache
+	GOPROXY=off go build -trimpath -o build/cloud-e2e/npc-relay-demo ./npc/relaydemo
+	xcrun swiftc -parse-as-library -O -module-cache-path "$(CURDIR)/build/swift-cache" \
+		macos/ProxyHandshake.swift macos/ProxySession.swift macos/ProxyLoopback.swift \
+		macos/RelayClient.swift macos/RelaySocket.swift macos/tests/RelayEndToEndTests.swift \
+		-o build/cloud-e2e/relay-e2e-tests
 
 .PHONY: proxy-check multi-proxy-build relay-guard-check
 PROXY_SWIFTC = xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache"
@@ -113,25 +95,6 @@ proxy-check: multi-proxy-build relay-guard-check
 	node cloud/relay/multi-proxy-check.mjs
 	node cloud/relay/multi-mac-check.mjs
 
-.PHONY: capture-build local-capture capture-check
-capture-build: macos-preview
-	go build -o build/offline-report ./npc/report
-
-local-capture: capture-build
-	node cloud/local/check.mjs --capture
-
-capture-check: capture-build
-	$(MAKE) capture-tests
-
-.PHONY: capture-tests
-capture-tests:
-	python3 -B scripts/test-local-sample.py build/offline-report
-	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/StatusSnapshot.swift macos/LocalCapture.swift macos/tests/CaptureTests.swift -o build/capture-tests
-	build/capture-tests
-	node cloud/local/check.mjs --capture-errors
-	python3 -B scripts/check-capture-ui.py
-	node cloud/local/check.mjs --capture-test
-
 .PHONY: local-admin admin-check
 local-admin: macos-preview
 	node cloud/relay/admin-client-check.mjs --demo
@@ -146,33 +109,3 @@ admin-check:
 	node cloud/relay/admin-client-check.mjs
 	node cloud/relay/admin-client-check.mjs --admin-path /test/owner
 	node --test cloud/relay/admin-input.test.mjs cloud/relay/audit.test.mjs cloud/relay/relay.test.mjs
-
-.PHONY: presence-build presence-tests presence-check local-presence
-presence-build:
-	mkdir -p build/swift-cache
-	go build -o build/monitor ./npc/monitor
-
-presence-tests: presence-build
-	node --test cloud/local/presence-worker.test.mjs cloud/local/monitor-server.test.mjs
-	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/Presence.swift macos/tests/PresenceTests.swift -o build/presence-tests
-	build/presence-tests
-	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/Presence.swift macos/PresenceFilter.swift macos/tests/PresenceFilterTests.swift -o build/presence-filter-tests
-	build/presence-filter-tests
-	node cloud/local/presence-demo.mjs --test
-
-presence-check: macos-preview
-	$(MAKE) presence-tests
-
-local-presence: macos-preview presence-build
-	node cloud/local/presence-demo.mjs
-
-.PHONY: inventory-check inventory-tests
-inventory-check: macos-preview
-	$(MAKE) inventory-tests
-
-inventory-tests:
-	go test -count=1 ./npc/inventory
-	sh scripts/test-inventory.sh
-	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/Asset.swift macos/NotesStore.swift macos/Recovery.swift macos/tests/RecoveryTests.swift -o build/recovery-tests
-	build/recovery-tests
-	python3 -B scripts/release-inventory.py > build/dependency-inventory.md

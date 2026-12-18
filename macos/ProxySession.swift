@@ -18,13 +18,20 @@ final class ProxySession {
     }
 
     /// 会话阶段：detect → socksGreeting → socksRequest → relay，
-    /// 或 detect → httpHead → relay。
+    /// 或 detect → httpHead → relay；R12J：凭据要求下 SOCKS5 在问候与
+    /// 请求之间插入 RFC1929 子协商（socksAuth）。
     enum Phase: Equatable {
-        case detect, socksGreeting, socksRequest, httpHead, relay
+        case detect, socksGreeting, socksAuth, socksRequest, httpHead, relay
     }
 
     private(set) var phase: Phase = .detect
     private var buffer = Data()
+    /// R12J：可选代理凭据；nil = 无鉴权（行为与现状完全一致）。
+    private let credentials: (user: String, password: String)?
+
+    init(credentials: (user: String, password: String)? = nil) {
+        self.credentials = credentials
+    }
 
     /// 喂入一段客户端字节，返回需执行的动作序列。
     /// relay 阶段的输入直接透传，不再缓存。
@@ -41,13 +48,17 @@ final class ProxySession {
                 guard let first = buffer.first else { return steps }
                 phase = first == 0x05 ? .socksGreeting : .httpHead
             case .socksGreeting:
-                switch ProxyHandshake.socksGreeting(buffer) {
+                switch ProxyHandshake.socksGreeting(buffer, requiresUserPassword: credentials != nil) {
                 case .needMore:
                     return steps
                 case .greetingAccepted(let consumed):
                     buffer.removeFirst(consumed)
                     steps.append(.write(ProxyHandshake.socks5AcceptMethodReply()))
                     phase = .socksRequest
+                case .greetingUserPassword(let consumed):
+                    buffer.removeFirst(consumed)
+                    steps.append(.write(ProxyHandshake.socks5AcceptAuthMethodReply()))
+                    phase = .socksAuth
                 case .rejected(let error):
                     steps.append(.write(ProxyHandshake.socks5MethodRejectReply()))
                     steps.append(.rejected(error))
@@ -55,6 +66,26 @@ final class ProxySession {
                 case .connect:
                     steps.append(.rejected(.malformed))
                     return steps
+                }
+            case .socksAuth:
+                switch ProxyHandshake.socks5AuthRequest(buffer) {
+                case .needMore:
+                    return steps
+                case .malformed:
+                    steps.append(.write(ProxyHandshake.socks5AuthFailureReply()))
+                    steps.append(.rejected(.malformed))
+                    return steps
+                case .credentials(let user, let password, let consumed):
+                    buffer.removeFirst(consumed)
+                    guard let expected = credentials,
+                          ProxyHandshake.constantTimeEqual(Data(user.utf8), Data(expected.user.utf8)),
+                          ProxyHandshake.constantTimeEqual(Data(password.utf8), Data(expected.password.utf8)) else {
+                        steps.append(.write(ProxyHandshake.socks5AuthFailureReply()))
+                        steps.append(.rejected(.proxyUnauthorized))
+                        return steps
+                    }
+                    steps.append(.write(ProxyHandshake.socks5AuthSuccessReply()))
+                    phase = .socksRequest
                 }
             case .socksRequest:
                 switch ProxyHandshake.socksRequest(buffer) {
@@ -73,7 +104,7 @@ final class ProxySession {
                     steps.append(.write(ProxyHandshake.socks5FailureReply()))
                     steps.append(.rejected(error))
                     return steps
-                case .greetingAccepted:
+                case .greetingAccepted, .greetingUserPassword:
                     steps.append(.rejected(.malformed))
                     return steps
                 }
@@ -82,6 +113,15 @@ final class ProxySession {
                 case .needMore:
                     return steps
                 case .connect(let target, let consumed):
+                    // R12J：配置凭据时校验 Proxy-Authorization: Basic，失败回 407。
+                    if let expected = credentials,
+                       ProxyHandshake.basicAuthorizationMismatch(buffer.subdata(in: 0..<consumed),
+                                                                 user: expected.user, password: expected.password) {
+                        buffer.removeFirst(consumed)
+                        steps.append(.write(ProxyHandshake.httpAuthRequiredReply()))
+                        steps.append(.rejected(.proxyUnauthorized))
+                        return steps
+                    }
                     buffer.removeFirst(consumed)
                     steps.append(.connect(target: target))
                     steps.append(.write(ProxyHandshake.httpSuccessReply()))
@@ -94,7 +134,7 @@ final class ProxySession {
                     steps.append(.write(ProxyHandshake.httpFailureReply()))
                     steps.append(.rejected(error))
                     return steps
-                case .greetingAccepted:
+                case .greetingAccepted, .greetingUserPassword:
                     steps.append(.rejected(.malformed))
                     return steps
                 }

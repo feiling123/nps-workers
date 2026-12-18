@@ -140,8 +140,10 @@ struct ProxyListTests {
         check("stopAll 停止全部", list.items.allSatisfy { !$0.running })
         check("stopAll 保留密钥", list.items.allSatisfy { !$0.keyHex.isEmpty })
         check("stopAll 释放端口", !canConnect(port: ports[0]))
+        for item in list.items { item.username = "u"; item.password = "p" }
         list.close()
         check("close 停止并清空全部密钥", list.items.allSatisfy { !$0.running && $0.keyHex.isEmpty })
+        check("close 清空认证凭据", list.items.allSatisfy { $0.username.isEmpty && $0.password.isEmpty })
         check("close 保留条目", list.items.count == countBefore)
 
         if failed > 0 { exit(1) }

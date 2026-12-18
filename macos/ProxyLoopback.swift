@@ -115,34 +115,54 @@ enum LoopbackProxyError: Error, LocalizedError {
     }
 }
 
+/// R12J：代理请求结果（内存请求日志用，不落盘、不含载荷与凭据）。
+enum ProxyRequestOutcome: String, Equatable {
+    case established = "建立"
+    case refused = "拒绝"
+    case authFailed = "认证失败"
+}
+
 /// M2 本机回环代理入口：仅监听 127.0.0.1，为每个客户端连接运行
 /// ProxySession；握手得到目标后向工厂请求隧道后端（本验收用回环
 /// 假后端，忽略目标内容），随后双向转发。隧道工厂在 M5 换成 relay
 /// 客户端。本类不含任何非回环网络访问。R13B：构造器可指定固定端口
-/// （0 仍为系统随机分配）；stop 等监听描述符真正释放后才返回，因此
-/// 停止后可立即用同一端口重建监听。
+/// （0 仍为系统随机分配）。R12J：stop 在锁内显式关闭监听 fd（停止后
+/// 立即可同端口重建）；可选凭据与请求上报回调供认证与日志使用。
 final class LoopbackProxy {
     /// 隧道后端工厂：返回与目标通信的连接；nil 表示后端不可用。
     typealias BackendFactory = (ProxyHandshake.Target) -> TunnelConnection?
+    /// R12J：代理凭据（用户名/密码；两者均空即无鉴权）。
+    typealias Credentials = (user: String, password: String)
+    /// R12J：请求上报回调（SOCKS5 认证失败时尚未解析目标，target 为 nil）。
+    typealias RequestReport = (ProxyHandshake.Target?, ProxyRequestOutcome) -> Void
 
     let port: UInt16
     private let listener: DispatchSourceRead
-    /// 监听 fd 释放信号：cancel 处理器发出；stop 等待它以保证立即可重绑。
-    private let released: DispatchSemaphore
+    private let listenFD: Int32
     private let lifecycle = NSLock()
     private var stopped = false
+    /// 监听 fd 已显式关闭标志（stop/deinit 幂等防双关）。
+    private var fdClosed = false
     private var clients: [Int32: TCPConnection] = [:]
     private let backend: BackendFactory
+    private let credentials: Credentials?
     private let onTimeout: (ProxyReadTimeout) -> Void
+    private let onRequest: RequestReport
     private let acceptQueue = DispatchQueue(label: "nps.loopback.proxy")
 
     /// 绑定 127.0.0.1 并开始接受连接。port 为 0 时由系统随机分配端口；
     /// 非零时精确绑定该端口，端口已被占用时抛 LoopbackProxyError.portInUse
-    /// （报错含端口号），不自动更换端口。
-    init(port requested: UInt16 = 0, onTimeout: @escaping (ProxyReadTimeout) -> Void = { _ in },
+    /// （报错含端口号），不自动更换端口。R12J：credentials 配置后 SOCKS5 走
+    /// RFC1929 子协商、HTTP CONNECT 校验 Proxy-Authorization Basic；onRequest
+    /// 在建立隧道成功/失败与认证失败处上报（用于内存请求日志）。
+    init(port requested: UInt16 = 0, credentials: Credentials? = nil,
+         onTimeout: @escaping (ProxyReadTimeout) -> Void = { _ in },
+         onRequest: @escaping RequestReport = { _, _ in },
          backend: @escaping BackendFactory) throws {
         self.backend = backend
+        self.credentials = credentials
         self.onTimeout = onTimeout
+        self.onRequest = onRequest
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
         var value: Int32 = 1
@@ -177,30 +197,30 @@ final class LoopbackProxy {
             throw CocoaError(.fileReadUnknown)
         }
         port = assignedPort
-        let releaseSignal = DispatchSemaphore(value: 0)
-        released = releaseSignal
+        listenFD = fd
         listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
         listener.setEventHandler { [weak self] in self?.acceptClient(fd) }
-        listener.setCancelHandler {
-            Darwin.close(fd)
-            releaseSignal.signal()
-        }
+        // R12J：监听 fd 由 stop() 在锁内显式关闭，cancel 处理器不再触碰 fd。
+        listener.setCancelHandler { }
         listener.resume()
     }
 
     deinit { stop() }
 
-    /// 同时停止监听和已建立的本机连接。幂等；等待监听描述符真正释放后才
-    /// 返回（超时兜底防死锁），因此停止后可以立即用同一端口重建监听。
+    /// 同时停止监听和已建立的本机连接。幂等；R12J：在锁内显式关闭监听
+    /// fd（fdClosed 防止 deinit/stop 双关），停止后可立即同端口重建监听。
     func stop() {
         lifecycle.lock()
         guard !stopped else { lifecycle.unlock(); return }
         stopped = true
         let active = clients
         clients.removeAll()
+        if !fdClosed {
+            fdClosed = true
+            Darwin.close(listenFD)
+        }
         lifecycle.unlock()
         listener.cancel()
-        _ = released.wait(timeout: .now() + 2)
         for client in active.values { client.close() }
     }
 
@@ -213,7 +233,9 @@ final class LoopbackProxy {
         defer { lifecycle.unlock() }
         guard !stopped else { return }
         clients[clientFD] = client
-        DispatchQueue.global().async {
+        // R12J：弱引用避免 serve 闭包延长代理生命周期（引用环排查）。
+        DispatchQueue.global().async { [weak self] in
+            guard let self else { client.close(); return }
             self.serve(client: client)
             self.lifecycle.lock()
             self.clients.removeValue(forKey: clientFD)
@@ -222,7 +244,7 @@ final class LoopbackProxy {
     }
 
     private func serve(client: TCPConnection) {
-        let session = ProxySession()
+        let session = ProxySession(credentials: credentials)
         var backendConnection: TunnelConnection?
         while let chunk = client.read() {
             let steps = session.ingest(chunk)
@@ -248,13 +270,16 @@ final class LoopbackProxy {
                         }
                         client.write(httpFailure ? ProxyHandshake.httpFailureReply()
                                                  : ProxyHandshake.socks5FailureReply())
+                        onRequest(target, .refused)
                         failed = true
                         break
                     }
                     backendConnection = connection
+                    onRequest(target, .established)
                 case .relay(let data):
                     guard backendConnection?.write(data) == true else { failed = true; break }
-                case .rejected:
+                case .rejected(let error):
+                    if case .proxyUnauthorized = error { onRequest(nil, .authFailed) }
                     failed = true
                 }
                 index += 1

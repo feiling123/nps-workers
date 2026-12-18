@@ -21,6 +21,8 @@ enum ProxyHandshakeError: Error, Equatable, LocalizedError {
     case notConnectMethod(String)
     /// 报文超过大小上限
     case headerTooLarge(Int)
+    /// R12J：代理认证失败（用户名或密码不符）
+    case proxyUnauthorized
 
     var errorDescription: String? {
         switch self {
@@ -42,6 +44,8 @@ enum ProxyHandshakeError: Error, Equatable, LocalizedError {
             return "握手错误：HTTP 隧道仅支持 CONNECT，收到 \(method)。"
         case .headerTooLarge(let bytes):
             return "握手错误：握手报文 \(bytes) 字节，超过上限。"
+        case .proxyUnauthorized:
+            return "握手错误：代理认证失败（用户名或密码不符）。"
         }
     }
 }
@@ -62,6 +66,8 @@ enum ProxyHandshake {
         case needMore
         /// SOCKS5 问候通过（选择方法 0x00）
         case greetingAccepted(consumed: Int)
+        /// R12J：SOCKS5 问候选中用户名/密码方法（0x02，要求子协商）
+        case greetingUserPassword(consumed: Int)
         /// 得到隧道目标
         case connect(target: Target, consumed: Int)
         /// 拒绝并说明原因
@@ -73,15 +79,22 @@ enum ProxyHandshake {
     /// HTTP CONNECT 握手头部上限。
     static let maxHttpHeaderBytes = 8 * 1024
 
-    /// SOCKS5 问候：VER NMETHODS METHODS…，接受包含 0x00 的方法表。
-    static func socksGreeting(_ data: Data) -> Verdict {
+    /// SOCKS5 问候：VER NMETHODS METHODS…。无凭据要求时接受包含 0x00 的
+    /// 方法表并选择 0x00（现状）；R12J：requiresUserPassword 时要求方法表
+    /// 含 0x02 并选择之（仅提供 0x00 的客户端被拒）。
+    static func socksGreeting(_ data: Data, requiresUserPassword: Bool = false) -> Verdict {
         let bytes = Array(data)
         guard bytes.count <= maxSocksBytes else { return .rejected(.headerTooLarge(bytes.count)) }
         guard bytes.count >= 2 else { return .needMore }
         guard bytes[0] == 0x05 else { return .rejected(.badVersion(Int(bytes[0]))) }
         let methodCount = Int(bytes[1])
         guard bytes.count >= 2 + methodCount else { return .needMore }
-        guard bytes[2..<(2 + methodCount)].contains(0x00) else { return .rejected(.noAcceptableMethod) }
+        let methods = bytes[2..<(2 + methodCount)]
+        if requiresUserPassword {
+            guard methods.contains(0x02) else { return .rejected(.noAcceptableMethod) }
+            return .greetingUserPassword(consumed: 2 + methodCount)
+        }
+        guard methods.contains(0x00) else { return .rejected(.noAcceptableMethod) }
         return .greetingAccepted(consumed: 2 + methodCount)
     }
 
@@ -171,6 +184,60 @@ enum ProxyHandshake {
         return .connect(target: .tcp(host: host, port: port), consumed: terminator)
     }
 
+    // MARK: R12J：RFC1929 用户名/密码子协商
+
+    /// RFC1929 子协商请求解析：VER(0x01) ULEN UNAME PLEN PASSWD。
+    enum AuthRequest: Equatable {
+        case needMore
+        case malformed
+        case credentials(user: String, password: String, consumed: Int)
+    }
+
+    static func socks5AuthRequest(_ data: Data) -> AuthRequest {
+        let bytes = Array(data)
+        guard bytes.count <= maxSocksBytes else { return .malformed }
+        guard bytes.count >= 2 else { return .needMore }
+        guard bytes[0] == 0x01 else { return .malformed }
+        let userLength = Int(bytes[1])
+        guard bytes.count >= 2 + userLength + 1 else { return .needMore }
+        let user = String(decoding: bytes[2..<(2 + userLength)], as: UTF8.self)
+        let passStart = 2 + userLength
+        guard bytes.count >= passStart + 1 else { return .needMore }
+        let passwordLength = Int(bytes[passStart])
+        guard bytes.count >= passStart + 1 + passwordLength else { return .needMore }
+        let password = String(decoding: bytes[(passStart + 1)..<(passStart + 1 + passwordLength)], as: UTF8.self)
+        return .credentials(user: user, password: password, consumed: passStart + 1 + passwordLength)
+    }
+
+    /// 校验 CONNECT 头部中的 Proxy-Authorization: Basic（常时比较）。
+    /// 返回 true 表示缺失或不匹配（应回 407）。
+    static func basicAuthorizationMismatch(_ head: Data, user: String, password: String) -> Bool {
+        let text = String(decoding: head, as: UTF8.self)
+        var provided: String?
+        for line in text.components(separatedBy: "\r\n") {
+            guard let separator = line.firstIndex(of: ":") else { continue }
+            guard String(line[..<separator]).lowercased().trimmingCharacters(in: .whitespaces)
+                    == "proxy-authorization" else { continue }
+            provided = String(line[line.index(after: separator)...]).trimmingCharacters(in: .whitespaces)
+        }
+        guard let value = provided, value.lowercased().hasPrefix("basic ") else { return true }
+        let encoded = String(value.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+        guard let decoded = Data(base64Encoded: encoded) else { return true }
+        return !constantTimeEqual(decoded, Data("\(user):\(password)".utf8))
+    }
+
+    /// 常时比较（长度不同也保持固定时间量级）。
+    static func constantTimeEqual(_ left: Data, _ right: Data) -> Bool {
+        let count = max(left.count, right.count)
+        var difference: UInt8 = left.count == right.count ? 0 : 1
+        for index in 0..<count {
+            let a = index < left.count ? left[left.startIndex + index] : 0
+            let b = index < right.count ? right[right.startIndex + index] : 0
+            difference |= a ^ b
+        }
+        return difference == 0
+    }
+
     // MARK: 应答构造
 
     /// SOCKS5 方法选择：0x00 无鉴权。
@@ -178,6 +245,15 @@ enum ProxyHandshake {
 
     /// SOCKS5 无可接受方法时应答 0xFF 并断开。
     static func socks5MethodRejectReply() -> Data { Data([0x05, 0xFF]) }
+
+    /// R12J：SOCKS5 选中用户名/密码方法（0x02）。
+    static func socks5AcceptAuthMethodReply() -> Data { Data([0x05, 0x02]) }
+
+    /// R12J：RFC1929 校验成功应答。
+    static func socks5AuthSuccessReply() -> Data { Data([0x01, 0x00]) }
+
+    /// R12J：RFC1929 校验失败应答（发送后断开）。
+    static func socks5AuthFailureReply() -> Data { Data([0x01, 0x01]) }
 
     /// SOCKS5 CONNECT 成功应答（绑定地址 0.0.0.0:0）。
     static func socks5SuccessReply() -> Data {
@@ -197,6 +273,11 @@ enum ProxyHandshake {
     /// HTTP 隧道拒绝应答。
     static func httpFailureReply() -> Data {
         Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".utf8)
+    }
+
+    /// R12J：HTTP 代理认证要求（407）。
+    static func httpAuthRequiredReply() -> Data {
+        Data("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"nps\"\r\nContent-Length: 0\r\n\r\n".utf8)
     }
 
     /// 返回首个 "\r\n\r\n" 结束位置（不含），未找到返回 nil。

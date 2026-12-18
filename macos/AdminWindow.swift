@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import SwiftUI
 
@@ -7,15 +8,6 @@ enum AdminDetailTab: String, CaseIterable, Identifiable {
     case device = "设备"
     case proxy = "本机代理"
     var id: String { rawValue }
-}
-
-/// R12I：主窗口「本机」分区入口回调（由 Main 注入打开既有窗口；默认空操作）。
-@MainActor
-final class LocalHub {
-    var showNotes: () -> Void = {}
-    var showReport: () -> Void = {}
-    var showCapture: () -> Void = {}
-    var showTool: () -> Void = {}
 }
 
 @MainActor
@@ -27,8 +19,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var selection: String?
     /// R12I：详情区标签（设备 / 本机代理）。
     @Published var detailTab: AdminDetailTab = .device
-    /// R12I：主窗口「本机」分区入口回调。
-    let hub = LocalHub()
+    /// R12J：设备密钥存取（演示/自检路径为内存版，不触真实钥匙串）。
+    let keyStore: DeviceKeyStoring
     @Published private(set) var rows: [AdminSnapshot.Device] = []
     @Published private(set) var status = "未连接"
     @Published private(set) var connected = false
@@ -55,12 +47,27 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     /// R12I：点击侧栏行：选中并重置名称草稿（详情默认展示完整信息）。
+    /// R12J：代理页打开时按选中设备自动从钥匙串填充代理密钥（可手动覆盖）。
     func select(_ recordID: String) {
         selection = recordID
         draftName = rows.first { $0.record_id == recordID }?.name ?? ""
+        fillProxyKeyFromStore(recordID: recordID)
     }
 
-    init(localPort: UInt16? = nil, adminPath: String = "/admin") {
+    /// R12J：切换详情标签；切到代理页时按选中设备自动填充。
+    func switchDetailTab(_ tab: AdminDetailTab) {
+        detailTab = tab
+        if let record = selection { fillProxyKeyFromStore(recordID: record) }
+    }
+
+    private func fillProxyKeyFromStore(recordID: String) {
+        guard detailTab == .proxy, let item = ProxyList.shared.selected,
+              item.keyHex.isEmpty, let key = keyStore.load(record: recordID) else { return }
+        item.keyHex = key
+    }
+
+    init(localPort: UInt16? = nil, adminPath: String = "/admin",
+         keyStore: DeviceKeyStoring? = nil) {
         demo = localPort != nil
         if let localPort {
             var normalized = adminPath
@@ -70,6 +77,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             client = AdminClient(scheme: RelayConfig.adminTLS ? "https" : "http", host: RelayConfig.adminHost,
                                  port: RelayConfig.adminPort, path: RelayConfig.adminPath)
         }
+        // R12J：--local-admin（演示/自检）用内存存取，避免污染真实钥匙串。
+        self.keyStore = keyStore ?? (localPort != nil ? MemoryDeviceKeyStore() : KeychainDeviceKeyStore())
         super.init()
     }
 
@@ -207,6 +216,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                     try Task.checkCancellation()
                     issued = key
                     committed = writing
+                    // R12J：签发/轮换成功即把 64hex 密钥存入钥匙串（账户 = record_id）。
+                    if let key { keyStore.save(key: key.key, record: key.record_id) }
                 } catch AdminClient.Failure.stale {
                     try Task.checkCancellation()
                     notice = "设备已被另一端修改。本次更改未保存，请核对最新版本再操作。"
@@ -296,12 +307,18 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
         prompt.addButton(withTitle: "取消")
         prompt.addButton(withTitle: title)
         guard prompt.runModal() == .alertSecondButtonReturn else { return }
+        if remove { removeDevice(device); return }
         perform { [self] in
-            if remove {
-                try await client.remove(token, device: device)
-                return nil
-            }
             return try await client.issue(token, replacing: device)
+        }
+    }
+
+    /// R12J：删除设备：成功后同步清除钥匙串中的设备密钥条目。
+    func removeDevice(_ device: AdminSnapshot.Device) {
+        perform { [self] in
+            try await client.remove(token, device: device)
+            keyStore.delete(record: device.record_id)
+            return nil
         }
     }
 
@@ -366,11 +383,73 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             window.disconnect()
             stub.stop()
         }
+        do {
+            // R12J：签发后密钥入库存取、删除设备后清除（演示路径为内存存取）。
+            let key = String(repeating: "0f", count: 32)
+            let digest = Data(SHA256.hash(data: Data((0..<32).map { _ in UInt8(0x0f) })))
+            let device = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+            let record = String(repeating: "3", count: 32)
+            let issuedJSON = #"{"key":"\#(key)","device_id":"\#(device)","record_id":"\#(record)"}"#
+            let stub = try AdminHttpStub { (method: String, path: String) -> (Int, String) in
+                if method == "GET", path == "/admin/devices" { return (200, empty) }
+                if method == "POST", path == "/admin/devices" { return (201, issuedJSON) }
+                if method == "DELETE" { return (204, "") }
+                return (404, "")
+            }
+            let window = AdminWindow(localPort: stub.port)
+            window.token = token
+            window.connect()
+            await window.job?.value
+            window.perform { try await window.client.issue(window.token, name: "钥匙串设备") }
+            await window.job?.value
+            guard window.keyStore.load(record: record) == key else {
+                print("FAIL: issued key should be stored")
+                exit(2)
+            }
+            window.dismissKey()
+            await window.job?.value
+            window.removeDevice(AdminSnapshot.Device(
+                record_id: record, device_id: device, name: "钥匙串设备", created_ms: 100,
+                revision: 1, revoked: false, online: false, last_seen_ms: 0,
+                sides: AdminSnapshot.Sides(npc: false, mac: false)))
+            await window.job?.value
+            guard window.keyStore.load(record: record) == nil else {
+                print("FAIL: removed device should clear stored key")
+                exit(2)
+            }
+            window.disconnect()
+            stub.stop()
+        }
     }
 
     /// 仅供冒烟与测试：等待当前请求完成（无请求时立即返回）。
     func waitForIdle() async {
         await job?.value
+    }
+
+    /// R12K 冒烟：密钥存取语义检查（内存实现，不触真实钥匙串）。
+    static func smokeKeyStoreCheck() {
+        let store = MemoryDeviceKeyStore()
+        let key = String(repeating: "0f", count: 32)
+        store.save(key: key, record: "record-a")
+        store.save(key: "ff", record: "record-b")
+        guard store.load(record: "record-a") == key,
+              store.load(record: "record-b") == "ff",
+              store.load(record: "missing") == nil else {
+            print("FAIL: key store save and load")
+            exit(1)
+        }
+        store.save(key: "aa", record: "record-a")
+        guard store.load(record: "record-a") == "aa" else {
+            print("FAIL: key store overwrite")
+            exit(1)
+        }
+        store.delete(record: "record-a")
+        guard store.load(record: "record-a") == nil else {
+            print("FAIL: key store delete")
+            exit(1)
+        }
+        print("PASS: key store save, overwrite and delete")
     }
 
     /// R12H/R12I 冒烟：空列表 → 连接面板 → 合成桩连接 → 列表渲染 →
@@ -688,12 +767,6 @@ private struct AdminView: View {
                 Text(model.demo ? "仅限本机试用，关闭窗口会删除演示设备和临时密钥。"
                      : "此窗口只显示所连接中继的设备。关闭窗口会清除本次管理凭证。")
                     .font(.caption2).foregroundStyle(.secondary)
-                Divider()
-                Text("本机").font(.caption).foregroundStyle(.secondary)
-                hubRow("设备笔记", "note.text", model.hub.showNotes)
-                hubRow("状态报告", "doc.text.magnifyingglass", model.hub.showReport)
-                hubRow("本机采集", "dot.scope", model.hub.showCapture)
-                hubRow("离线清单工具", "shippingbox", model.hub.showTool)
             }
             .padding(12)
         }
@@ -708,22 +781,14 @@ private struct AdminView: View {
         }
     }
 
-    /// R12I：「本机」分区入口行（点击打开既有窗口，不重写内容）。
-    private func hubRow(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .buttonStyle(.plain)
-        .padding(.vertical, 3)
-    }
-
     // MARK: 详情
 
     private var detail: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.connected, model.issued == nil, !model.showingHistory {
-                Picker("视图", selection: $model.detailTab) {
+                Picker("视图", selection: Binding(
+                    get: { model.detailTab },
+                    set: { model.switchDetailTab($0) })) {
                     ForEach(AdminDetailTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
                 }
                 .pickerStyle(.segmented)
@@ -733,7 +798,7 @@ private struct AdminView: View {
             Group {
                 if let issued = model.issued { issuedCard(issued) }
                 else if model.showingHistory { historyCard }
-                else if model.detailTab == .proxy { ProxyTab(list: ProxyList.shared) }
+                else if model.detailTab == .proxy { ProxyTab(list: ProxyList.shared, model: model) }
                 else if let device = model.selectedDevice { deviceSection(device) }
                 else {
                     VStack(spacing: 10) {
@@ -922,8 +987,10 @@ private struct VisualEffectView: NSViewRepresentable {
 }
 
 /// R12I：详情区「本机代理」标签：与 ⌘P 窗口共享同一 ProxyList 的快捷配置。
+/// R12J：密钥可从钥匙串按选中设备填充（可手动覆盖，来源提示）。
 private struct ProxyTab: View {
     @ObservedObject var list: ProxyList
+    let model: AdminWindow
 
     var body: some View {
         if list.items.isEmpty {
@@ -951,7 +1018,7 @@ private struct ProxyTab: View {
                 }
                 .frame(maxWidth: 360)
                 if let item = list.selected {
-                    ProxyQuickCard(item: item, list: list)
+                    ProxyQuickCard(item: item, list: list, model: model)
                 }
                 Spacer(minLength: 0)
             }
@@ -960,9 +1027,27 @@ private struct ProxyTab: View {
 }
 
 /// R12I：本机代理快捷卡：端口、密钥、启停与运行状态（复用 ProxyController/ProxyList 引擎）。
+/// R12J：可选用户名/密码、密钥来源提示与最近请求日志。
 private struct ProxyQuickCard: View {
     @ObservedObject var item: ProxyController
     @ObservedObject var list: ProxyList
+    let model: AdminWindow
+
+    /// 选中设备在钥匙串中的密钥（无则 nil）。
+    private var storedKey: String? {
+        guard let device = model.selectedDevice else { return nil }
+        return model.keyStore.load(record: device.record_id)
+    }
+
+    private var keySourceCaption: String {
+        if item.keyHex.isEmpty {
+            return "密钥来源：手动输入（可从钥匙串填充）"
+        }
+        if let stored = storedKey, item.keyHex == stored {
+            return "密钥来源：钥匙串（可手动覆盖）"
+        }
+        return "密钥来源：手动"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -987,6 +1072,23 @@ private struct ProxyQuickCard: View {
             SecureField("粘贴此 NPC 的 64 位设备密钥", text: $item.keyHex)
                 .textFieldStyle(.roundedBorder)
                 .disabled(item.busy)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("用户名（可选）").font(.caption).foregroundStyle(.secondary)
+                    TextField("留空即无鉴权", text: $item.username)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 150)
+                        .disabled(item.busy)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("密码（可选）").font(.caption).foregroundStyle(.secondary)
+                    SecureField("留空即无鉴权", text: $item.password)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(item.busy)
+                }
+                Spacer(minLength: 0)
+            }
+            Text(keySourceCaption).font(.caption2).foregroundStyle(.secondary)
             HStack(spacing: 10) {
                 if item.busy { ProgressView().controlSize(.small) }
                 if item.running {
@@ -999,6 +1101,20 @@ private struct ProxyQuickCard: View {
             }
             if let issue = list.problem(for: item) {
                 Text(issue).font(.footnote).foregroundStyle(.orange)
+            }
+            if !item.entries.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(item.entries.suffix(5).reversed(), id: \.id) { entry in
+                        HStack(spacing: 8) {
+                            Text(entry.time).font(.system(.caption2, design: .monospaced))
+                            Text(entry.target).font(.system(.caption2, design: .monospaced))
+                                .lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Text(entry.outcome.rawValue).font(.caption2)
+                                .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
+                        }
+                    }
+                }
             }
         }
         .padding(12)

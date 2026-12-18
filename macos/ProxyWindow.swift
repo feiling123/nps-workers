@@ -11,6 +11,14 @@ enum ProxyMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// R12J：单条代理请求日志（内存环形缓冲 200 条，不落盘、不含载荷与凭据）。
+struct ProxyRequestEntry: Identifiable, Equatable {
+    let id = UUID()
+    let time: String      // HH:mm:ss
+    let target: String    // host:port；SOCKS5 认证失败时尚未解析目标，为 "—"
+    let outcome: ProxyRequestOutcome
+}
+
 /// 代理管理窗口的控制器：管理本机代理入口生命周期并发布状态。
 /// 本地演示走内存回显后端；Cloudflare 模式经 RelayClient（WSS）连接
 /// build.sh 配置的中继地址，设备密钥由用户输入，指纹注册经
@@ -33,6 +41,11 @@ final class ProxyController: ObservableObject, Identifiable {
     }
     @Published var mode: ProxyMode = .cloudflare
     @Published var keyHex = ""
+    /// R12J：可选代理认证凭据（均空 = 无鉴权；仅内存，随条目生命周期）。
+    @Published var username = ""
+    @Published var password = ""
+    /// R12J：请求日志（内存环形 200 条，停止清空，不落盘）。
+    @Published private(set) var entries: [ProxyRequestEntry] = []
     @Published private(set) var running = false
     /// 启动中（异步握手/建监听）状态，与 running 互斥。
     @Published private(set) var starting = false
@@ -120,12 +133,16 @@ final class ProxyController: ObservableObject, Identifiable {
         // 只在主线程确认启动仍然有效后才开放本机端口。
         let proxy: LoopbackProxy
         do {
-            // R12G：把 SOCKS5/HTTP CONNECT 解析出的目标随 OPEN 帧发给 NPC 按流拨号。
-            proxy = try LoopbackProxy(port: port, onTimeout: { [weak self] timeout in
+            // R12G：把 SOCKS5/HTTP CONNECT 解析出的目标随 OPEN 帧发给 NPC 按流拨号；
+            // R12J：可选认证与请求日志回调。
+            proxy = try LoopbackProxy(port: port, credentials: Self.authPair(username, password),
+                                      onTimeout: { [weak self] timeout in
                 DispatchQueue.main.async {
                     guard let self, self.generation == expected, self.running else { return }
                     self.append(timeout.message)
                 }
+            }, onRequest: { [weak self] target, outcome in
+                DispatchQueue.main.async { self?.recordRequest(target, outcome) }
             }, backend: { target in relay.openStream(target: target) })
         } catch {
             relay.close()
@@ -169,7 +186,7 @@ final class ProxyController: ObservableObject, Identifiable {
     }
 
     /// 停止代理入口；启动中调用即取消本次连接（迟到回调按代次拒绝并清理）。
-    /// 关闭窗口时自动调用。
+    /// 关闭窗口时自动调用。R12J：停止即清空请求日志。
     func stop() {
         guard starting || running else { return }
         generation += 1
@@ -180,8 +197,30 @@ final class ProxyController: ObservableObject, Identifiable {
         starting = false
         running = false
         listenPort = 0
+        entries = []
         statusText = "已停止"
         append("已停止监听并断开中继。")
+    }
+
+    /// R12J：可选凭据（均空 = 无鉴权，行为与现状一致）。
+    static func authPair(_ user: String, _ password: String) -> (user: String, password: String)? {
+        user.isEmpty && password.isEmpty ? nil : (user, password)
+    }
+
+    /// 请求日志时间格式。
+    private static let entryTime: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
+
+    /// R12J：记录一条代理请求（环形 200，仅内存，不含载荷与凭据）。
+    private func recordRequest(_ target: ProxyHandshake.Target?, _ outcome: ProxyRequestOutcome) {
+        let text = target.flatMap { RelayClient.openPayload(for: $0) }
+            .map { String(decoding: $0, as: UTF8.self) } ?? "—"
+        entries.append(ProxyRequestEntry(time: Self.entryTime.string(from: Date()),
+                                          target: text, outcome: outcome))
+        if entries.count > 200 { entries.removeFirst(entries.count - 200) }
     }
 
     /// 向部署的中继注册当前设备指纹（HMAC 校验材料）。
@@ -330,9 +369,14 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
         guard let added = list.selected, list.items.count == 4 else { return false }
         list.remove(added)
         guard list.items.count == 3, list.selected === list.items.last else { return false }
-        for item in list.items { item.keyHex = String(repeating: "ab", count: 32) }
+        for item in list.items {
+            item.keyHex = String(repeating: "ab", count: 32)
+            item.username = "u"
+            item.password = "p"
+        }
         window.close()
-        return list.items.allSatisfy { !$0.busy && $0.keyHex.isEmpty }
+        return list.items.allSatisfy { !$0.busy && $0.keyHex.isEmpty
+            && $0.username.isEmpty && $0.password.isEmpty && $0.entries.isEmpty }
     }
 
     /// 关闭窗口即停止代理并清空设备密钥（R06 语义：不留后台与凭证）。
@@ -470,6 +514,17 @@ private struct ProxyDetail: View {
                 }
             }
             .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
+            HStack(spacing: 16) {
+                VStack(alignment: .leading) {
+                    Text("用户名（可选）").font(.caption).foregroundStyle(.secondary)
+                    TextField("留空即无鉴权", text: $item.username)
+                }
+                VStack(alignment: .leading) {
+                    Text("密码（可选）").font(.caption).foregroundStyle(.secondary)
+                    SecureField("留空即无鉴权", text: $item.password)
+                }
+            }
+            .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
             configuration
             HStack(spacing: 14) {
                 Button(item.starting ? "取消连接" : item.running ? "停止代理" : "启动代理") {
@@ -491,6 +546,32 @@ private struct ProxyDetail: View {
                     Text(issue ?? item.statusText).font(.callout)
                         .foregroundStyle(issue == nil ? Color.secondary : .orange).lineLimit(2)
                 }
+            }
+            Divider()
+            HStack {
+                Text("请求日志").font(.headline)
+                Spacer()
+                Text("最近 200 条 · 仅内存").font(.caption).foregroundStyle(.secondary)
+            }
+            if item.entries.isEmpty {
+                Text("暂无请求").font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(item.entries.suffix(50).reversed(), id: \.id) { entry in
+                            HStack(spacing: 10) {
+                                Text(entry.time).font(.system(.caption, design: .monospaced))
+                                Text(entry.target).font(.system(.caption, design: .monospaced))
+                                    .lineLimit(1).truncationMode(.middle)
+                                Spacer()
+                                Text(entry.outcome.rawValue).font(.caption)
+                                    .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 160)
             }
             Divider()
             HStack {

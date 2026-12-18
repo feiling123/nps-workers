@@ -169,6 +169,118 @@ struct ProxyLoopbackTests {
             check("停 A 后 B 数据回环", survivor.read() == Data("ping-multiple".utf8))
             survivor.close()
             proxyB.stop()
+
+            // R12J：同端口反复 启→停→再启（三轮监听，每轮收发验证）。
+            let echoR = try EchoServer()
+            var listener = try LoopbackProxy(backend: { _ in try? TCPConnection(port: echoR.port) })
+            let reusedPort = listener.port
+            for round in 1...3 {
+                if round > 1 {
+                    listener = try LoopbackProxy(port: reusedPort, backend: { _ in try? TCPConnection(port: echoR.port) })
+                }
+                check("第 \(round) 轮绑定同端口", listener.port == reusedPort)
+                let roundClient = try TCPConnection(port: reusedPort)
+                roundClient.write(Data([0x05, 0x01, 0x00]))
+                check("第 \(round) 轮方法应答", roundClient.read(max: 16) == Data([0x05, 0x00]))
+                roundClient.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]))
+                check("第 \(round) 轮建流应答", roundClient.read(max: 16)
+                      == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+                roundClient.write(Data("ping-r\(round)".utf8))
+                check("第 \(round) 轮数据回环", roundClient.read() == Data("ping-r\(round)".utf8))
+                roundClient.close()
+                listener.stop()
+            }
+            // 停止后其他条目复用该端口。
+            let borrower = try LoopbackProxy(port: reusedPort, backend: { _ in try? TCPConnection(port: echoR.port) })
+            check("其他条目复用释放端口", borrower.port == reusedPort)
+            borrower.stop()
+
+            // R12J：可选认证——SOCKS5（正确凭据通过）。
+            let cred = (user: "owner", password: "secret")
+            let authed = try LoopbackProxy(credentials: cred, backend: { _ in try? TCPConnection(port: echo.port) })
+            let authClient = try TCPConnection(port: authed.port)
+            authClient.write(Data([0x05, 0x02, 0x00, 0x02]))
+            check("SOCKS5 问候选中 0x02", authClient.read(max: 16) == Data([0x05, 0x02]))
+            authClient.write(Data([0x01, 0x05]) + Data("owner".utf8) + Data([0x06]) + Data("secret".utf8))
+            check("SOCKS5 认证成功应答", authClient.read(max: 16) == Data([0x01, 0x00]))
+            authClient.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]))
+            check("SOCKS5 认证后建流应答", authClient.read(max: 16)
+                  == Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+            authClient.write(Data("ping-auth".utf8))
+            check("SOCKS5 认证后数据回环", authClient.read() == Data("ping-auth".utf8))
+            authClient.close()
+
+            // 错误凭据拒绝并断开。
+            let badClient = try TCPConnection(port: authed.port)
+            badClient.write(Data([0x05, 0x01, 0x02]))
+            check("SOCKS5 错误凭据也选中 0x02", badClient.read(max: 16) == Data([0x05, 0x02]))
+            badClient.write(Data([0x01, 0x05]) + Data("owner".utf8) + Data([0x06]) + Data("wrong!".utf8))
+            check("SOCKS5 错误凭据拒绝", badClient.read(max: 16) == Data([0x01, 0x01]))
+            check("SOCKS5 错误凭据断开", badClient.read() == nil)
+            badClient.close()
+
+            // 配置凭据时仅提供 0x00 的客户端被拒。
+            let plainClient = try TCPConnection(port: authed.port)
+            plainClient.write(Data([0x05, 0x01, 0x00]))
+            check("配置凭据时选 0x00 被拒", plainClient.read(max: 16) == Data([0x05, 0xFF]))
+            check("被拒后断开", plainClient.read() == nil)
+            plainClient.close()
+            authed.stop()
+
+            // 可选认证——HTTP CONNECT。
+            let httpAuth = try LoopbackProxy(credentials: cred, backend: { _ in try? TCPConnection(port: echo.port) })
+            let httpBad = try TCPConnection(port: httpAuth.port)
+            httpBad.write(Data("CONNECT 127.0.0.1:\(echo.port) HTTP/1.1\r\n\r\n".utf8))
+            check("HTTP 无凭据 407", httpBad.read(max: 256) == ProxyHandshake.httpAuthRequiredReply())
+            check("HTTP 407 后断开", httpBad.read() == nil)
+            httpBad.close()
+            let basic = Data("owner:secret".utf8).base64EncodedString()
+            let httpGood = try TCPConnection(port: httpAuth.port)
+            httpGood.write(Data("CONNECT 127.0.0.1:\(echo.port) HTTP/1.1\r\nProxy-Authorization: Basic \(basic)\r\n\r\n".utf8))
+            check("HTTP 正确凭据建立", httpGood.read(max: 128) == ProxyHandshake.httpSuccessReply())
+            httpGood.write(Data("ping-basic".utf8))
+            check("HTTP 认证后数据回环", httpGood.read() == Data("ping-basic".utf8))
+            httpGood.close()
+            httpAuth.stop()
+
+            // R12J：请求日志回调（建立 / 认证失败 / 拒绝）。
+            let logLock = NSLock()
+            var logged: [ProxyRequestOutcome] = []
+            let recorder: (ProxyHandshake.Target?, ProxyRequestOutcome) -> Void = { _, outcome in
+                logLock.lock(); defer { logLock.unlock() }
+                logged.append(outcome)
+            }
+            let loggedProxy = try LoopbackProxy(credentials: cred, onRequest: recorder,
+                                                 backend: { _ in try? TCPConnection(port: echo.port) })
+            let okClient = try TCPConnection(port: loggedProxy.port)
+            okClient.write(Data([0x05, 0x01, 0x02]))
+            _ = okClient.read(max: 16)
+            okClient.write(Data([0x01, 0x05]) + Data("owner".utf8) + Data([0x06]) + Data("secret".utf8))
+            _ = okClient.read(max: 16)
+            okClient.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90]))
+            _ = okClient.read(max: 16)
+            okClient.close()
+            let failClient = try TCPConnection(port: loggedProxy.port)
+            failClient.write(Data([0x05, 0x01, 0x02]))
+            _ = failClient.read(max: 16)
+            failClient.write(Data([0x01, 0x05]) + Data("owner".utf8) + Data([0x06]) + Data("wrong!".utf8))
+            _ = failClient.read(max: 16)
+            failClient.close()
+            loggedProxy.stop()
+            let refusedProxy = try LoopbackProxy(onRequest: recorder, backend: { _ in nil })
+            let refusedClient = try TCPConnection(port: refusedProxy.port)
+            refusedClient.write(Data([0x05, 0x01, 0x00]))
+            _ = refusedClient.read(max: 16)
+            refusedClient.write(Data([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50]))
+            _ = refusedClient.read(max: 16)
+            refusedClient.close()
+            refusedProxy.stop()
+            logLock.lock()
+            let outcomes = logged
+            logLock.unlock()
+            check("请求日志记录建立", outcomes.contains(.established))
+            check("请求日志记录认证失败", outcomes.contains(.authFailed))
+            check("请求日志记录拒绝", outcomes.contains(.refused))
         } catch {
             failed += 1
             print("FAIL: 固定端口场景失败：\(error)")

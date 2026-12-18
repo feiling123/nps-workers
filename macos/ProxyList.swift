@@ -43,6 +43,8 @@ final class ProxyList: ObservableObject {
         observers.removeValue(forKey: item.id)
         item.stop()
         item.keyHex = ""
+        item.username = ""
+        item.password = ""
         items.remove(at: index)
         if selectedID == item.id {
             selectedID = items.isEmpty ? nil : items[min(index, items.count - 1)].id
@@ -78,6 +80,10 @@ final class ProxyList: ObservableObject {
 
     func close() {
         stopAll()
-        for item in items { item.keyHex = "" }
+        for item in items {
+            item.keyHex = ""
+            item.username = ""
+            item.password = ""
+        }
     }
 }

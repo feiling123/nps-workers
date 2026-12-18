@@ -148,16 +148,10 @@ printf '中继端点：%s:%s%s（TLS=%s）\n' "$ws_host" "$ws_port" "$ws_path" "
 
 mkdir -p "$contents/MacOS" "$contents/Resources" build/swift-cache "$CLANG_MODULE_CACHE_PATH"
 plutil -lint macos/Info.plist
+# R12K：本机离线功能删除——编译清单仅保留管理、代理与钥匙串链路。
 xcrun swiftc -parse-as-library -O -target "$(uname -m)-apple-macosx13.0" \
-  -module-cache-path "$PWD/build/swift-cache" build/relay-config/RelayConfig.swift macos/Main.swift macos/AdminSnapshot.swift macos/AdminAudit.swift macos/AdminClient.swift macos/AdminWindow.swift macos/Recovery.swift macos/ToolExport.swift macos/Asset.swift macos/AssetImport.swift macos/SignedInventory.swift macos/LocalCapture.swift macos/CaptureWindow.swift macos/StatusSnapshot.swift macos/StatusView.swift macos/Presence.swift macos/PresenceFilter.swift macos/PresenceWindow.swift macos/NotesStore.swift macos/ArchiveUI.swift macos/Editor.swift macos/ProxyHandshake.swift macos/ProxySession.swift macos/ProxyLoopback.swift macos/RelayClient.swift macos/RelaySocket.swift macos/ProxyList.swift macos/ProxyWindow.swift -o "$binary"
+  -module-cache-path "$PWD/build/swift-cache" build/relay-config/RelayConfig.swift macos/Main.swift macos/AdminSnapshot.swift macos/AdminAudit.swift macos/AdminClient.swift macos/AdminWindow.swift macos/KeychainStore.swift macos/ProxyHandshake.swift macos/ProxySession.swift macos/ProxyLoopback.swift macos/RelayClient.swift macos/RelaySocket.swift macos/ProxyList.swift macos/ProxyWindow.swift -o "$binary"
 cp macos/Info.plist "$contents/Info.plist"
-python3 -B scripts/inventory-build.py
-tools="$contents/Resources/OfflineTools"
-mkdir -p "$tools"
-cp build/inventory-tools/manifest.json "$tools/"
-for target in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
-    install -m 644 "build/inventory-tools/inventory-$target" "$tools/inventory-$target.bin"
-done
 codesign --force --sign - --timestamp=none "$bundle"
 codesign --verify --strict --verbose "$bundle"
 plutil -lint "$contents/Info.plist"
