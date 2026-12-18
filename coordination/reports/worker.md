@@ -1,8 +1,8 @@
-批次 R12G / worker
+批次 R12H / worker
 状态 DONE
-改动 cloud/relay/relay.test.mjs +3 用例（OPEN 载荷字节级透传：IPv4/[::1] 带括号两形态、无载荷兼容）；docs/proxy-relay-plan.md §4 协议更新（OPEN 载荷定义、npc 按流拨号、-target 移除、三端同步）
-结果 服务端确认零改动（room/frames 载荷透明）；38 项全过；核对无 BLOCKED
-测试 node --test relay.test.mjs 38/38
-边界 Go/Swift 客户端行为由 mac/report 卡覆盖
+改动 docs/admin-management.md（补「桌面主窗口即管理端（⌘D 聚焦）」一句）；Makefile 验收链核对（未改文件）
+结果 grep 核对 build/dashboard.html 依赖均落在 CLI 产物（make check/filter-test）与 build/ 目录，App 包解耦后 make verify/check/macos-preview/local-acceptance 全部成立（协调者实跑 local-acceptance 61 PASS 验证）；admin-client-check.mjs 无需改动（--local-admin 入口语义保持）
+测试 协调者代跑全链
+边界 无
 阻塞 无
-日志 build/pi/worker
+日志 无

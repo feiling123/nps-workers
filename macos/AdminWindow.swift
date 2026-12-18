@@ -6,6 +6,9 @@ import SwiftUI
 final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var token = ""
     @Published var query = ""
+    @Published var draftName = ""
+    /// R12H：侧栏选中设备（按 record_id）；断开时清空。
+    @Published var selection: String?
     @Published private(set) var rows: [AdminSnapshot.Device] = []
     @Published private(set) var status = "未连接"
     @Published private(set) var connected = false
@@ -41,9 +44,10 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     func show(testing: Bool = false) {
         if window == nil {
             let panel = NSWindow(contentViewController: NSHostingController(rootView: AdminView(model: self)))
-            panel.title = "NPS · 中继设备管理"
-            panel.setContentSize(NSSize(width: 820, height: 530))
+            panel.title = "NPS 管理"
+            panel.setContentSize(NSSize(width: 1000, height: 640))
             panel.styleMask.insert(.resizable)
+            panel.styleMask.insert(.miniaturizable)
             panel.isReleasedWhenClosed = false
             panel.isRestorable = false
             panel.delegate = self
@@ -108,6 +112,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
         job?.cancel()
         token = ""
         query = ""
+        selection = nil
         rows = []
         showingHistory = false
         events = []
@@ -227,6 +232,17 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
         }
     }
 
+    /// R12H：详情卡片内联改名：校验名称后复用 perform（冲突/If-Match 提示不变）。
+    func rename(_ device: AdminSnapshot.Device, to raw: String) {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard connected && !busy && !dialogOpen && !showingHistory else { return }
+        guard (1...64).contains(name.unicodeScalars.count) else { status = "请填写 1 至 64 个字符的名称"; return }
+        perform { [self] in
+            try await client.update(token, device: device, name: name)
+            return nil
+        }
+    }
+
     func confirm(_ device: AdminSnapshot.Device, remove: Bool) {
         guard connected && !busy && !dialogOpen && !showingHistory else { return }
         dialogOpen = true
@@ -308,6 +324,40 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             }
             window.disconnect()
             stub.stop()
+        }
+    }
+
+    /// 仅供冒烟与测试：等待当前请求完成（无请求时立即返回）。
+    func waitForIdle() async {
+        await job?.value
+    }
+
+    /// R12H 冒烟：空列表 → 连接面板 → 合成桩连接 → 列表渲染 → 断开。
+    /// 复用 AdminHttpStub（仅回环合成数据），不触真实网络。
+    static func smokeStubConnection() async {
+        let one = #"{"record_id":"11111111111111111111111111111111","device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"冒烟设备一","created_ms":500,"revision":1,"revoked":false,"online":true,"last_seen_ms":800,"sides":{"npc":true,"mac":false}}"#
+        let two = #"{"record_id":"22222222222222222222222222222222","device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"冒烟设备二","created_ms":400,"revision":1,"revoked":true,"online":false,"last_seen_ms":0,"sides":{"npc":false,"mac":false}}"#
+        let snapshot = #"{"now_ms":1000,"devices":["# + one + "," + two + "]}"
+        do {
+            let stub = try AdminHttpStub { (method: String, path: String) -> (Int, String) in
+                if method == "GET", path == "/admin/devices" { return (200, snapshot) }
+                return (404, "")
+            }
+            let window = AdminWindow(localPort: stub.port)
+            window.token = String(repeating: "s", count: 48)
+            window.connect()
+            await window.waitForIdle()
+            guard window.connected, window.rows.count == 2,
+                  window.rows.first?.name == "冒烟设备一" else {
+                print("FAIL: management window synthetic list rendering")
+                exit(1)
+            }
+            window.disconnect()
+            stub.stop()
+            print("PASS: management window connects to stub and renders list")
+        } catch {
+            print("FAIL: management smoke stub could not start")
+            exit(1)
         }
     }
 }
@@ -414,89 +464,372 @@ private final class AdminHttpStub {
     }
 }
 
+/// R12H：主窗口视图——ChatGPT 风格三区布局（顶栏 + 侧栏 + 详情），全部系统
+/// 控件与系统色，深浅模式自动跟随；未连接时居中显示连接面板。
 private struct AdminView: View {
     @ObservedObject var model: AdminWindow
+
     var body: some View {
+        VStack(spacing: 0) {
+            topBar
+            Divider()
+            if !model.notice.isEmpty { noticeBanner }
+            if model.connected {
+                HStack(spacing: 0) {
+                    sidebar
+                    Divider()
+                    detail
+                }
+            } else {
+                connectPanel
+            }
+        }
+        .frame(minWidth: 880, minHeight: 560)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: model.rows.count) { _ in
+            if model.selection == nil || !model.rows.contains(where: { $0.record_id == model.selection }) {
+                model.selection = model.rows.first?.record_id
+            }
+        }
+        .onChange(of: model.selection) { _ in syncDraft() }
+        .onChange(of: selectedDevice?.revision) { _ in syncDraft() }
+        .onAppear { syncDraft() }
+    }
+
+    private var selectedDevice: AdminSnapshot.Device? {
+        guard let selection = model.selection else { return nil }
+        return model.rows.first { $0.record_id == selection }
+    }
+
+    private func syncDraft() { model.draftName = selectedDevice?.name ?? "" }
+
+    // MARK: 顶栏
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(model.connected ? Color.accentColor : Color(nsColor: .systemGray))
+                    .frame(width: 8, height: 8)
+                Text(model.connected ? "已连接" : "未连接")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(model.connected ? Color.primary : Color.secondary)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 4)
+            .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
+            Text(model.address)
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).help(model.address)
+            Spacer()
+            if model.busy { ProgressView().controlSize(.small) }
+            if model.connected {
+                if model.issued == nil {
+                    Button(model.showingHistory ? "返回设备" : "操作记录") { model.toggleHistory() }
+                        .disabled(model.busy)
+                }
+                Button("刷新") { model.refresh() }
+                    .disabled(model.busy || model.issued != nil)
+                if !model.demo {
+                    Button("断开") { model.disconnect() }
+                        .disabled(model.busy || model.issued != nil)
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    private var noticeBanner: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(model.notice).font(.footnote).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("知道了") { model.dismissNotice() }.controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        .padding(.horizontal, 16).padding(.top, 8)
+    }
+
+    // MARK: 未连接：居中连接面板
+
+    private var connectPanel: some View {
+        VStack(spacing: 18) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 64))
+                .foregroundStyle(.secondary)
+            VStack(spacing: 6) {
+                Text(model.demo ? "本地演示" : "连接到中继管理端").font(.title2)
+                Text(model.address)
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle).help(model.address)
+            }
+            if model.demo {
+                Text("演示密钥已由启动器预置，可直接连接。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                SecureField("管理员密钥（仅本次连接）", text: $model.token)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 320)
+                    .onSubmit { model.connect() }
+            }
+            Button(model.busy ? "连接中…" : "连接") { model.connect() }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy || (!model.demo && model.token.isEmpty))
+            Text(model.status)
+                .font(.footnote)
+                .foregroundStyle(model.status.contains("无权限") ? Color.orange : Color.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: 侧栏
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("搜索设备名或 ID", text: $model.query)
+                    .textFieldStyle(.plain)
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+            .padding(.horizontal, 12).padding(.top, 12)
+
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(filteredDevices, id: \.record_id) { device in
+                        DeviceRow(device: device)
+                            .contentShape(Rectangle())
+                            .onTapGesture { model.selection = device.record_id }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(model.selection == device.record_id
+                                          ? Color.accentColor.opacity(0.18) : Color.clear)
+                            )
+                    }
+                }
+                .padding(.horizontal, 4).padding(.vertical, 8)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                Text(model.status).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                Button {
+                    model.edit()
+                } label: {
+                    Label("新建设备", systemImage: "plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(model.busy || model.issued != nil)
+                Text(model.demo ? "仅限本机试用，关闭窗口会删除演示设备和临时密钥。"
+                     : "此窗口只显示所连接中继的设备。关闭窗口会清除本次管理凭证。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(12)
+        }
+        .frame(width: 260)
+        .background(VisualEffectView(material: .sidebar))
+    }
+
+    private var filteredDevices: [AdminSnapshot.Device] {
+        model.rows.filter {
+            model.query.isEmpty || $0.name.localizedCaseInsensitiveContains(model.query)
+                || $0.device_id.localizedCaseInsensitiveContains(model.query)
+        }
+    }
+
+    // MARK: 详情
+
+    private var detail: some View {
+        Group {
+            if let issued = model.issued { issuedCard(issued) }
+            else if model.showingHistory { historyCard }
+            else if let device = selectedDevice { deviceSection(device) }
+            else {
+                VStack(spacing: 10) {
+                    Image(systemName: "sidebar.leading")
+                        .font(.system(size: 40)).foregroundStyle(.secondary)
+                    Text("从左侧选择设备查看详情").foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func deviceSection(_ device: AdminSnapshot.Device) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text(model.demo ? "本地演示" : "中继设备").font(.title2.bold())
-                Text(model.address).foregroundColor(.secondary)
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("设备名称").font(.caption).foregroundStyle(.secondary)
+                    TextField("设备名称", text: $model.draftName)
+                        .textFieldStyle(.roundedBorder)
+                }
+                Button("保存名称") { model.rename(device, to: model.draftName) }
+                    .disabled(model.busy || device.revoked || model.draftName.isEmpty)
+                Spacer(minLength: 0)
+            }
+            VStack(spacing: 0) {
+                fieldRow("device_id", device.device_id)
+                fieldRow("record_id", device.record_id)
+                fieldRow("创建时间", Self.utcTime(ms: device.created_ms))
+                fieldRow("版本 · 状态", "v\(device.revision) · \(device.revoked ? "已停用" : device.online ? "在线" : "离线")")
+                fieldRow("最近上报", device.last_seen_ms == 0 ? "尚未上报" : Self.utcTime(ms: device.last_seen_ms))
+                fieldRow("sides", "npc \(device.sides.npc) · mac \(device.sides.mac)")
+            }
+            HStack(spacing: 12) {
+                Button {
+                    model.confirm(device, remove: false)
+                } label: {
+                    Label("轮换密钥", systemImage: "arrow.triangle.2.circlepath")
+                }
+                Button(role: .destructive) {
+                    model.confirm(device, remove: true)
+                } label: {
+                    Label("删除设备", systemImage: "trash")
+                }
                 Spacer()
-                if model.busy { ProgressView().controlSize(.small) }
-                if model.connected && model.issued == nil {
-                    Button(model.showingHistory ? "返回设备" : "操作记录") { model.toggleHistory() }.disabled(model.busy)
-                }
-                if model.connected && !model.demo {
-                    Button("断开") { model.disconnect() }.disabled(model.busy || model.issued != nil)
-                }
             }
-            if !model.connected && !model.demo {
-                HStack {
-                    SecureField("管理员密钥（仅本次连接）", text: $model.token)
-                    Button("连接") { model.connect() }.disabled(model.token.isEmpty)
-                }
+            .disabled(model.busy)
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    private func fieldRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Text(title).font(.footnote).foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .leading)
+            Text(value)
+                .font(.system(.footnote, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func issuedCard(_ issued: AdminClient.Issued) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("请立即保存设备密钥，关闭后无法再次查看。", systemImage: "key.horizontal")
+                .font(.body.weight(.semibold))
+            Text(issued.key)
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor)))
+            Text("设备 \(issued.device_id)")
+                .font(.system(.footnote, design: .monospaced)).foregroundStyle(.secondary)
+            Button("已保存，隐藏密钥") { model.dismissKey() }
+        }
+        .padding(12)
+        .frame(maxWidth: 480, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    private var historyCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("操作记录").font(.headline)
+                Spacer()
+                Text("最近 30 天 · 最多 50 条 · UTC 时间")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Text(model.status).foregroundColor(.secondary)
-            if !model.notice.isEmpty {
-                HStack {
-                    Text(model.notice).foregroundColor(.orange).fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("知道了") { model.dismissNotice() }
+            if model.events.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+                    Text(model.busy ? "正在读取…" : "暂无操作记录").foregroundStyle(.secondary)
                 }
-            }
-            if let issued = model.issued {
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("请立即保存设备密钥，关闭后无法再次查看。").bold()
-                        Text(issued.key).font(.system(.body, design: .monospaced)).textSelection(.enabled)
-                        Button("已保存，隐藏密钥") { model.dismissKey() }
-                    }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            } else if model.showingHistory {
-                List(model.events.indices, id: \.self) { index in
-                    let event = model.events[index]
-                    HStack {
-                        Text(event.utcTime).font(.system(.caption, design: .monospaced))
-                        Text("管理员").foregroundColor(.secondary)
-                        Text(event.actionTitle).frame(width: 72, alignment: .leading)
-                        Text(event.record_id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                        Spacer()
-                        Text(event.resultTitle).foregroundColor(event.result == "success" ? .secondary : .orange)
-                    }.padding(.vertical, 6)
-                }
-                .overlay {
-                    if model.events.isEmpty && !model.busy && model.status.hasPrefix("最近") { Text("暂无操作记录") }
-                }
-            } else if model.connected {
-                HStack {
-                    TextField("按名称或设备 ID 搜索", text: $model.query)
-                    Button("刷新") { model.refresh() }.disabled(model.busy)
-                    Button("新建设备") { model.edit() }.disabled(model.busy)
-                }
-                List(model.rows.filter { model.query.isEmpty || $0.name.localizedCaseInsensitiveContains(model.query)
-                    || $0.device_id.localizedCaseInsensitiveContains(model.query) }, id: \.record_id) { device in
-                    HStack {
-                        Text(device.revoked ? "已停用" : device.online ? "在线" : "离线")
-                            .foregroundColor(device.online ? .green : .secondary)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(device.name).bold().lineLimit(1)
-                            Text(device.device_id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
-                            Text("记录 \(device.record_id.prefix(8)) · 版本 \(device.revision)")
-                                .font(.caption).foregroundColor(.secondary).help(device.record_id)
-                            Text(device.last_seen_ms == 0 ? "尚未上报" : "最近上报 " +
-                                 Date(timeIntervalSince1970: Double(device.last_seen_ms)/1000).formatted())
-                                .font(.caption).foregroundColor(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(model.events.indices, id: \.self) { index in
+                            let event = model.events[index]
+                            HStack(spacing: 10) {
+                                Text(event.utcTime)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Text(event.actionTitle).frame(width: 64, alignment: .leading)
+                                Text(event.record_id)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .lineLimit(1).truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                Spacer()
+                                Text(event.resultTitle)
+                                    .foregroundStyle(event.result == "success" ? Color.secondary : Color.orange)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 6)
                         }
-                        Spacer()
-                        Button("改名") { model.edit(device) }.disabled(device.revoked)
-                        Button("轮换密钥") { model.confirm(device, remove: false) }
-                        Button("删除", role: .destructive) { model.confirm(device, remove: true) }
-                    }.padding(.vertical, 5).buttonStyle(.bordered).disabled(model.busy)
+                    }
                 }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    /// UTC ISO8601（毫秒 + Z）；与 AdminAudit.utcTime 同算法，避免格式化器毫秒截断。
+    private static func utcTime(ms: Int64) -> String {
+        let comps = Calendar(identifier: .gregorian).dateComponents(
+            in: TimeZone(secondsFromGMT: 0)!,
+            from: Date(timeIntervalSince1970: TimeInterval(ms / 1000)))
+        return String(format: "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                      comps.year ?? 0, comps.month ?? 0, comps.day ?? 0,
+                      comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0, Int(ms % 1000))
+    }
+}
+
+/// 侧栏设备行：两行式（名称 + 状态·版本），已撤销置灰并带「已停用」标签。
+private struct DeviceRow: View {
+    let device: AdminSnapshot.Device
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(device.online ? Color.accentColor : Color(nsColor: .systemGray))
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(device.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(device.revoked ? Color.secondary : Color.primary)
+                    if device.revoked {
+                        Text("已停用")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Capsule().fill(Color(nsColor: .systemGray)))
+                    }
+                }
+                Text("\(device.online ? "在线" : "离线") · v\(device.revision)")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Text(model.demo ? "仅限本机试用，关闭窗口会删除演示设备和临时密钥。" : "此窗口只显示所连接中继的设备。关闭窗口会清除本次管理凭证。")
-                .font(.callout).foregroundColor(.secondary)
-        }.padding(24).frame(minWidth: 710, minHeight: 390)
+        }
+    }
+}
+
+/// R12H：侧栏系统材质容器（NSVisualEffectView 桥接，深浅模式自动跟随）。
+private struct VisualEffectView: NSViewRepresentable {
+    let material: NSVisualEffectView.Material
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.material = material
     }
 }

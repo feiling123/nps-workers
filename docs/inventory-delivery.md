@@ -2,7 +2,7 @@
 
 ## 在这台 Mac 上运行
 
-在项目目录运行 `GOPROXY=off make macos-preview`，打开 `build/NPS Management.app`。需要 Go、Python 3、Node.js 和 Xcode 命令行工具。首页是内置演示，按 ⌘N 使用本机设备清单。演示账号、余额、网络状态都不能用于判断实际设备情况。本文只介绍离线清单。同机监测及实验性代理窗口的范围见[项目说明](../README.md)。
+在项目目录运行 `GOPROXY=off make macos-preview`，打开 `build/NPS Management.app`。需要 Go、Python 3、Node.js 和 Xcode 命令行工具。主窗口为管理端（未连接时仅显示连接面板，无内置演示数据），按 ⌘N 使用本机设备清单。本文只介绍离线清单。同机监测及代理窗口的范围见[项目说明](../README.md)。
 
 ## 添加独立设备
 

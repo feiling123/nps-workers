@@ -1,16 +1,16 @@
-# macOS 离线管理预览
+# macOS 管理端应用
 
-从仓库根目录运行 `make preview`，随后运行 `sh macos/build.sh`。需要 macOS、Xcode Command Line Tools 和项目预览工具链。输出为 `build/NPS Management.app`，按当前 Mac 架构编译，最低部署版本设为 macOS 13。更新预览数据后须重新构建。
+主窗口即管理端：左侧栏为设备列表（名称、在线状态、撤销标记与搜索框），右侧为设备详情、操作（改名、轮换、删除，含版本冲突提示）与操作记录；顶部显示中继地址与连接状态；未连接时中央显示连接面板（输入管理密钥）。界面为 SwiftUI 卡片化布局，自适应系统深色模式，不内嵌任何网页快照或模拟数据。
 
-AppKit 窗口中的 WKWebView 仅读取应用包内置的 dashboard.html 快照。网页使用内存存储，禁止后续导航，无网络资源依赖和脚本到原生文件系统的接口。演示操作不会访问真实账户。
+从仓库根目录直接运行 `sh macos/build.sh` 构建应用（无需先生成预览页面；`make macos-preview` 亦可）。需要 macOS 与 Xcode Command Line Tools。输出为 `build/NPS Management.app`，按当前 Mac 架构编译，最低部署版本设为 macOS 13。
 
-构建脚本执行 plist、静态资源比对和本地临时签名验证。临时签名仅用于本机开发，未使用开发者身份或进行公证。脚本不启动 GUI。
+构建脚本执行 plist、离线工具打包和本地临时签名验证。临时签名仅用于本机开发，未使用开发者身份或进行公证。脚本不启动 GUI。
 
-也可运行 `make macos-preview`。要验证内置页面，执行 `"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test`。使用隐藏窗口加载 WKWebView，依次验证清单、搜索、详情、重置、账户演示、资源卡片及功能范围文字。成功返回 0，渲染超时返回非零。此检查不验证云端账户。
+自检执行 `"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test`：依次验证离线工具、管理窗口未连接起始态与合成桩连接后的列表渲染、代理窗口三配置、状态报告与笔记 UI。成功返回 0，超时或断言失败返回非零。此检查不连接真实云端。
 
 ## 连接真实中继
 
-在仓库根目录先运行 `make preview` 生成内置页面，再于构建时指定中继域名（例如 `relay.example.workers.dev`）：
+构建时指定中继域名（例如 `relay.example.workers.dev`），无需先生成预览页面：
 
 ```sh
 RELAY_HOST=<workers.dev 域名> sh macos/build.sh
@@ -29,7 +29,7 @@ RELAY_WS_URL=wss://www.test.com/api/ sh macos/build.sh              # ⌘P 代�
 
 URL 形态为 `<scheme>://<host>[:port][/path/]`（`http://`、`ws://` 仅限回环），路径须为 1..4 段 `[A-Za-z0-9_-]`、总长 ≤64，尾斜杠自动去除。路径自定义只是防扫描的混淆层，鉴权仍由 ADMIN_KEY 与设备密钥的 HMAC 挑战应答承担。
 
-云端用法：⌘D 管理窗口连接构建时指定的同一中继，输入部署方在 Cloudflare 环境变量中设置的 ADMIN_KEY 后即可查看与轮换设备（密钥运行时提供，不编入程序）；⌘P 代理窗口粘贴 ⌘D 生成的设备密钥，请先启动同版本 NPC。SOCKS5/HTTP CONNECT 解析出的目标地址随 OPEN 帧按流发给 NPC 拨号，NPC 可在其可达网络内代为连接。关闭窗口会取消启动、停止监听并清空输入框。参见[联调范围](../README.md)。
+云端用法：主窗口（⌘D 聚焦）连接构建时指定的同一中继，输入部署方在 Cloudflare 环境变量中设置的 ADMIN_KEY 后即可查看与轮换设备（密钥运行时提供，不编入程序）；⌘P 代理窗口粘贴主窗口生成的设备密钥，请先启动同版本 NPC。SOCKS5/HTTP CONNECT 解析出的目标地址随 OPEN 帧按流发给 NPC 拨号，NPC 可在其可达网络内代为连接。关闭代理窗口会取消启动、停止监听并清空输入框。参见[联调范围](../README.md)。
 
 ## ⌘P 多 NPC 独立本机端口
 
@@ -45,7 +45,7 @@ Mac、Worker 和 NPC 必须支持同一版握手。版本缺失或不兼容会�
 
 ## 中继设备管理
 
-用 `GOPROXY=off make local-admin` 启动独立的临时管理演示。常规应用内的 ⌘D 则连接构建时指定的中继，需输入管理员密钥。两者都支持按名称或设备 ID 搜索、改名、轮换与删除。轮换和删除会先弹出确认窗口。详见[管理模式](../docs/admin-management.md)。
+用 `GOPROXY=off make local-admin` 启动独立的临时管理演示。应用主窗口（⌘D 聚焦）连接构建时指定的中继，需输入管理员密钥。两者都支持按名称或设备 ID 搜索、改名、轮换与删除。轮换和删除会先弹出确认窗口。详见[管理模式](../docs/admin-management.md)。
 
 ## 本地监测窗口
 

@@ -2,7 +2,7 @@
 
 首期 Agent 仅支持 macOS。Windows Agent 暂缓，NPC 候选平台不变。本机网络代理已经恢复开发并进入联调：入口仅在 macOS 本机（SOCKS5/HTTP，127.0.0.1），中转层用 Cloudflare（自建 relay-v1 + Durable Object）。管理版离线链路（签名清单、设备笔记、恢复包）不变。详见[代理中转实施计划](docs/proxy-relay-plan.md)。
 
-当前桌面首页为离线管理预览。使用模拟设备生成静态 HTML，可搜索设备、筛选模式和连接状态、查看资源预算。首页不连接 Cloudflare，不接受真实账号或密钥。云端中继尚未验收。
+桌面主窗口为真实管理端：连接中继后显示云端设备，支持新建、改名、轮换、删除与查看操作记录（审计）。未连接时仅显示连接面板（核对中继地址并输入管理密钥），不加载任何模拟数据或网页快照。⌘D 聚焦主窗口，⌘P 打开代理窗口。
 
 ## 多 NPC 端口与双 Mac 连接（R13B / R13C）
 
@@ -28,7 +28,7 @@
 
 自动检查用 `GOPROXY=off make presence-check`，需要本机回环端口和 AppKit。此入口独立于代理和离线清单。
 
-macOS 应用可用 **⌘N** 打开本机设备笔记，按 **⌘S** 保存。支持加密备份和同机恢复。笔记独立于模拟清单，恢复需要原钥匙串密钥。详见[操作说明](macos/README.md)与[第四轮验证](docs/verification-04.md)。
+macOS 应用可用 **⌘N** 打开本机设备笔记，按 **⌘S** 保存。支持加密备份和同机恢复。笔记独立于设备清单，恢复需要原钥匙串密钥。详见[操作说明](macos/README.md)与[第四轮验证](docs/verification-04.md)。
 
 macOS 按 ⌘O 可打开设备状态报告窗口，导入 [本地 Worker 的只读报告](build/status-report.json)。这是一次性文件快照，不表示设备已注册或在线。见[第五轮验证](docs/verification-05.md)。
 
@@ -92,9 +92,9 @@ GOPROXY=off make local-capture
 
 双击 [Cloudflare 管理端.command](Cloudflare%20管理端.command)，回车默认只运行本地检查。远程发布需要专用 D1、Access 配置、Wrangler 登录和终端确认。本轮未更改云端。见[部署说明](cloud/deploy/README.md)和[第六轮验证](docs/verification-06.md)。
 
-## 本地启动
+## 本地启动（CLI 预览工具）
 
-在仓库根目录运行 `make preview`，用浏览器打开 [build/dashboard.html](build/dashboard.html)。默认 5 台。调整规模时运行 `go run ./cmd/agent -devices 30 > build/dashboard.html`，支持 0（空清单，真实部署建议）、5、30。
+在仓库根目录运行 `make preview`，用浏览器打开 [build/dashboard.html](build/dashboard.html)。默认 5 台。调整规模时运行 `go run ./cmd/agent -devices 30 > build/dashboard.html`，支持 0（空清单，真实部署建议）、5、30。这是独立的命令行预览工具，与 macOS 应用无关：dashboard.html 只存在于 build/，不进入应用包。
 
 运行 `make check` 检查格式、Go 静态分析、单元测试、内存 SQLite 迁移、预览构建和页面筛选逻辑。该命令将预览重生成为 30 台。测试不访问外部账户，每个数据库测试从新建内存库开始，结束自动释放。
 
@@ -102,18 +102,18 @@ GOPROXY=off make local-capture
 
 ## 目录与进度
 
-- [cmd/agent](cmd/agent) 包含预览生成器和内嵌 HTML。[macos](macos) 包含桌面预览、离线清单与独立监测窗口。
+- [cmd/agent](cmd/agent) 包含预览生成器和内嵌 HTML（仅 CLI 工具，与 App 无关）。[macos](macos) 包含管理端主窗口、离线清单与独立监测窗口。
 - [internal/inventory](internal/inventory) 与 [internal/quota](internal/quota) 负责本地检索、统计周期、阈值和未知状态。
 - [cloud/worker](cloud/worker) 记录环境规划。[迁移](cloud/migrations)和[测试](cloud/tests)覆盖管理元数据、审计、迁移与本地恢复。
 - [shared](shared) 记录字段约定。[npc](npc) 包含离线清单、报告、前台监测与中继演示程序。
 - [开发计划](DEVELOPMENT_PLAN.md) · [需求规格](REQUIREMENTS.md) · [技术设计](TECHNICAL_DESIGN.md) · [首次验证](docs/verification.md) · [第二轮验证和容量预测](docs/verification-02.md)
 - [部署到 Cloudflare](docs/cloud-deploy.md) · [NPC 构建与设备端运行](docs/npc-build.md) · [实现与部署说明（一页式）](docs/operations.md)
 
-## macOS 桌面预览
+## macOS 应用
 
-在 macOS 上使用 Xcode Command Line Tools 运行 `make macos-preview`，打开 [NPS Management.app](build/NPS%20Management.app)。该命令打包五台合成设备，部署目标设为 macOS 13，当前已在 arm64 主机验证。开发签名仅供本机使用。账户演示无需也不接收真实密码。选中设备名称可查看详情。
+在 macOS 上使用 Xcode Command Line Tools 运行 `make macos-preview`，打开 [NPS Management.app](build/NPS%20Management.app)。主窗口即管理端：未连接显示连接面板，连接后显示设备列表与详情。部署目标设为 macOS 13，当前已在 arm64 主机验证。开发签名仅供本机使用。应用不内嵌网页快照或合成设备数据。
 
-首次检查只读 Worker 时在 cloud/worker 目录执行 `npm ci --ignore-scripts`，回到项目根目录执行 `make verify`。该命令执行整体检查并打包 30 台演示设备。额外运行 `"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test` 可在本机运行 WebKit 交互自检。自检结束自动退出。
+首次检查只读 Worker 时在 cloud/worker 目录执行 `npm ci --ignore-scripts`，回到项目根目录执行 `make verify`。该命令执行整体检查并构建应用。额外运行 `"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test` 可在本机运行自检（离线工具、管理窗口未连接起始态与合成桩连接后的列表渲染、代理窗口三配置、状态报告与笔记 UI），自检结束自动退出。
 
 - [用量快照格式](docs/usage-snapshot.md) · [容量报告](docs/capacity-report.md)
 - [只读 Worker 与身份校验](cloud/worker/README.md) · [网络访问评审](docs/network-access-review.md)

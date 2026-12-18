@@ -1,8 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-test -s build/dashboard.html || { echo "Run make preview first" >&2; exit 1; }
-grep -Fq '<html lang="zh-CN">' build/dashboard.html || { echo "Unexpected dashboard markup" >&2; exit 1; }
+# R12H：主窗口为原生管理端，不再校验或嵌入 dashboard.html 离线快照。
 bundle='build/NPS Management.app'
 contents="$bundle/Contents"
 binary="$contents/MacOS/NPSManagement"
@@ -152,7 +151,6 @@ plutil -lint macos/Info.plist
 xcrun swiftc -parse-as-library -O -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path "$PWD/build/swift-cache" build/relay-config/RelayConfig.swift macos/Main.swift macos/AdminSnapshot.swift macos/AdminAudit.swift macos/AdminClient.swift macos/AdminWindow.swift macos/Recovery.swift macos/ToolExport.swift macos/Asset.swift macos/AssetImport.swift macos/SignedInventory.swift macos/LocalCapture.swift macos/CaptureWindow.swift macos/StatusSnapshot.swift macos/StatusView.swift macos/Presence.swift macos/PresenceFilter.swift macos/PresenceWindow.swift macos/NotesStore.swift macos/ArchiveUI.swift macos/Editor.swift macos/ProxyHandshake.swift macos/ProxySession.swift macos/ProxyLoopback.swift macos/RelayClient.swift macos/RelaySocket.swift macos/ProxyList.swift macos/ProxyWindow.swift -o "$binary"
 cp macos/Info.plist "$contents/Info.plist"
-cp build/dashboard.html "$contents/Resources/dashboard.html"
 python3 -B scripts/inventory-build.py
 tools="$contents/Resources/OfflineTools"
 mkdir -p "$tools"
@@ -163,5 +161,4 @@ done
 codesign --force --sign - --timestamp=none "$bundle"
 codesign --verify --strict --verbose "$bundle"
 plutil -lint "$contents/Info.plist"
-cmp build/dashboard.html "$contents/Resources/dashboard.html"
 file "$binary"

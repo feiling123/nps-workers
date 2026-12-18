@@ -60,8 +60,6 @@ sh scripts/cloud-e2e.sh <域名> [中继路径前缀]   # 默认 /relay；未设
 ## 2. macOS 管理端编译
 
 ```sh
-make preview                       # 生成内置页面（必须先跑）
-go run ./cmd/agent -devices 0 > build/dashboard.html   # 可选：空清单，不携带合成设备
 RELAY_ADMIN_URL=https://<域名>/<管理前缀>/ \
 RELAY_WS_URL=wss://<域名>/<中继前缀>/ \
   sh macos/build.sh                # 产物 build/NPS Management.app
@@ -70,7 +68,7 @@ RELAY_WS_URL=wss://<域名>/<中继前缀>/ \
 
 - 编译期严格校验（域名/端口/路径/TLS：非回环强制 TLS），产物为本地临时签名（本机可用，未公证）。
 - 冒烟：`"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test`。
-- 使用：⌘D 管理窗口（输入 ADMIN_KEY，创建/轮换/删除设备，密钥仅显示一次）；⌘P 代理窗口（多设备列表，默认 1080/1081/1082 端口，粘贴设备密钥启动；撤销/换钥即断）。
+- 使用：主窗口（⌘D 聚焦）输入 ADMIN_KEY，创建/轮换/删除设备并查看审计（密钥仅显示一次）；⌘P 代理窗口（多设备列表，默认 1080/1081/1082 端口，粘贴设备密钥启动；撤销/换钥即断）。
 - 本地全量回归：`GOPROXY=off make local-acceptance`（57 项 PASS，含 proxy-check 多 NPC/双 Mac 联调）。
 
 ## 3. NPC 设备端编译与部署
@@ -98,7 +96,8 @@ sh scripts/build-npc.sh <平台> https://<域名>/<中继前缀>/ <设备密钥6
 
 | 检查 | 命令 | 覆盖 |
 |---|---|---|
-| 全量 | `GOPROXY=off make local-acceptance` | 57 项 PASS：格式/静态/单元/迁移/预览/管理/采集/监测/清单/恢复/WebKit |
+| 全量 | `GOPROXY=off make local-acceptance` | 格式/静态/单元/迁移/CLI 预览/管理端冒烟（不含 WebKit）/采集/监测/清单/恢复 |
+| 管理端 | `GOPROXY=off make admin-check`（admin-client-check --window-test 不变） | 管理引擎、审计与主窗口复测 |
 | 代理链路 | `GOPROXY=off make proxy-check` | 握手 28 + 状态机 10 + 回环 22 + 生命周期 + OPEN 目标编码 + Miniflare+npc E2E（150KB 跨帧）+ 多 NPC 三端口 + 双 Mac 并发 |
 | 中继单测 | `node --test cloud/relay/relay.test.mjs` | 38 项：双前缀路由、错误码、OPEN 载荷透传、多 Mac 流隔离、轮换断连 |
 | Go NPC | `GOPROXY=off go test -race ./npc/...` | 五形态 URL 解析、EventOpen.Target、按流拨号 |
