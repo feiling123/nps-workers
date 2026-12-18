@@ -394,7 +394,7 @@ private struct ProxyView: View {
                 HStack {
                     Text("本机代理").font(.headline)
                     Spacer()
-                    Text("\(list.runningCount) / \(list.items.count) 运行中")
+                    Text("\(String(list.runningCount)) / \(String(list.items.count)) 运行中")
                         .foregroundStyle(.secondary).font(.caption)
                 }
                 .padding(.horizontal, 10)

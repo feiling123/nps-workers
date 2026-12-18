@@ -34,6 +34,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var status = "未连接"
     @Published private(set) var connected = false
     @Published private(set) var busy = false
+    /// R12N：后台刷新进行中（不阻断 UI，仅防重叠请求）。
+    @Published private(set) var fetching = false
     @Published private(set) var issued: AdminClient.Issued?
     @Published private(set) var showingHistory = false
     @Published private(set) var events: [AdminAudit.Event] = []
@@ -245,15 +247,20 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
 
     func refresh() {
         guard !dialogOpen else { return }
-        perform(writing: false) { nil }
+        perform(writing: false, quiet: true) { nil }
     }
 
-    private func perform(writing: Bool = true, _ change: @escaping @MainActor () async throws -> AdminClient.Issued?) {
-        guard connected && !busy && issued == nil else { return }
-        busy = true
+    /// quiet：后台/定时刷新不置 busy（避免每 5 秒全局按钮闪烁与旋转指示）。
+    /// 串行保护用独立 fetching 标志：不阻断 UI，仅防重叠请求；写操作
+    /// 仍可立即发起（并发 HTTP 互不影响，冲突由 If-Match 保护）。
+    private func perform(writing: Bool = true, quiet: Bool = false,
+                         _ change: @escaping @MainActor () async throws -> AdminClient.Issued?) {
+        guard connected && !busy && issued == nil, quiet ? !fetching : true else { return }
+        fetching = true
+        if !quiet { busy = true }
         if writing { notice = "" }
         job = Task {
-            defer { if !Task.isCancelled { busy = false } }
+            defer { if !Task.isCancelled { busy = false; fetching = false } }
             var committed = false
             do {
                 try Task.checkCancellation()
@@ -822,9 +829,10 @@ private struct AdminView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(model.busy || model.issued != nil)
-                Text(model.demo ? "仅限本机试用，关闭窗口会删除演示设备和临时密钥。"
-                     : "此窗口只显示所连接中继的设备。关闭窗口会清除本次管理凭证。")
-                    .font(.caption2).foregroundStyle(.secondary)
+                if model.demo {
+                    Text("仅限本机试用，关闭窗口会删除演示设备和临时密钥。")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
             }
             .padding(12)
         }
@@ -844,12 +852,13 @@ private struct AdminView: View {
     private var detail: some View {
         VStack(alignment: .leading, spacing: 0) {
             if model.connected, model.issued == nil, !model.showingHistory {
-                Picker("视图", selection: Binding(
+                Picker("", selection: Binding(
                     get: { model.detailTab },
                     set: { model.switchDetailTab($0) })) {
                     ForEach(AdminDetailTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
                 }
                 .pickerStyle(.segmented)
+                .labelsHidden()
                 .frame(width: 220)
                 .padding(.bottom, 12)
             }
@@ -1021,7 +1030,7 @@ private struct DeviceRow: View {
                             .background(Capsule().fill(Color(nsColor: .systemGray)))
                     }
                 }
-                Text("\(device.online ? "在线" : "离线") · v\(device.revision)")
+                Text("\(device.online ? "在线" : "离线") · v\(String(device.revision))")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -1091,7 +1100,7 @@ private struct DeviceProxyCard: View {
                 Text(device.name).font(.headline)
                 Spacer()
                 if let item, item.running {
-                    Text("127.0.0.1:\(item.listenPort)").font(.system(.callout, design: .monospaced))
+                    Text("127.0.0.1:\(String(item.listenPort))").font(.system(.callout, design: .monospaced))
                     Text("运行中").font(.callout).foregroundStyle(Color(nsColor: .systemGreen))
                         .frame(width: 52, alignment: .trailing)
                 } else {
@@ -1113,13 +1122,9 @@ private struct DeviceProxyCard: View {
     @ViewBuilder
     private var noEntryControls: some View {
         formRow("监听端口") {
-            HStack(spacing: 4) {
-                Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
-                TextField("1080", text: $model.draftPort)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 84)
-                Text("留空默认 1080").font(.caption2).foregroundStyle(.secondary)
-            }
+            TextField("1080", text: $model.draftPort)
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 84)
         }
         formRow("用户名") {
             TextField("可选，留空即无鉴权", text: $model.draftUser)
@@ -1187,14 +1192,10 @@ private struct DeviceProxyItemCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             formRow("监听端口") {
-                HStack(spacing: 4) {
-                    Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
-                    TextField("1080", text: $item.portText)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 84)
-                        .disabled(item.busy)
-                    Text("留空默认 1080").font(.caption2).foregroundStyle(.secondary)
-                }
+                TextField("1080", text: $item.portText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 84)
+                    .disabled(item.busy)
             }
             formRow("用户名") {
                 TextField("可选，留空即无鉴权", text: $item.username)
@@ -1270,20 +1271,28 @@ private struct DeviceProxyItemCard: View {
     @ViewBuilder
     private var requestLog: some View {
         Divider()
-        VStack(alignment: .leading, spacing: 3) {
-            Text("最近请求").font(.caption).foregroundStyle(.secondary)
-            ForEach(item.entries.suffix(8).reversed(), id: \.id) { entry in
-                HStack(spacing: 8) {
-                    Text(entry.time).font(.system(.caption2, design: .monospaced))
-                        .frame(width: 64, alignment: .leading)
-                    Text(entry.target).font(.system(.caption2, design: .monospaced))
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer(minLength: 0)
-                    Text(entry.outcome.rawValue).font(.caption2)
-                        .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
-                        .frame(width: 52, alignment: .trailing)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("最近请求 · \(String(item.entries.count))").font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(item.entries.reversed(), id: \.id) { entry in
+                        HStack(spacing: 8) {
+                            Text(entry.time).font(.system(.caption2, design: .monospaced))
+                                .frame(width: 64, alignment: .leading)
+                            Text(entry.target).font(.system(.caption2, design: .monospaced))
+                                .lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                            Text(entry.outcome.rawValue).font(.caption2)
+                                .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
+                                .frame(width: 52, alignment: .trailing)
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxHeight: 156)
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor)))
         }
     }
 
