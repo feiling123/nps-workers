@@ -80,7 +80,7 @@ local-acceptance:
 	python3 -B scripts/test-batch-input.py
 	"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test --check-local-report --check-batch-pair
 
-.PHONY: proxy-check multi-proxy-build
+.PHONY: proxy-check multi-proxy-build relay-guard-check
 PROXY_SWIFTC = xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache"
 PROXY_SOURCES = macos/ProxyHandshake.swift macos/ProxySession.swift macos/ProxyLoopback.swift
 RELAY_SOURCES = $(PROXY_SOURCES) macos/RelayClient.swift macos/RelaySocket.swift
@@ -91,7 +91,14 @@ multi-proxy-build:
 	$(PROXY_SWIFTC) $(PROXY_UI_SOURCES) macos/tests/ProxyListTests.swift -o build/proxy-list-tests
 	$(PROXY_SWIFTC) $(PROXY_UI_SOURCES) macos/tests/MultiProxyTests.swift -o build/multi-proxy-tests
 
-proxy-check: multi-proxy-build
+relay-guard-check:
+	mkdir -p build/swift-cache
+	$(PROXY_SWIFTC) macos/RelaySocket.swift macos/tests/RelaySocketLimitTests.swift -o build/relay-socket-limit-tests
+	build/relay-socket-limit-tests
+	$(PROXY_SWIFTC) $(RELAY_SOURCES) macos/tests/RelayGuardTests.swift -o build/relay-guard-tests
+	build/relay-guard-tests
+
+proxy-check: multi-proxy-build relay-guard-check
 	mkdir -p build/swift-cache
 	$(PROXY_SWIFTC) macos/ProxyHandshake.swift macos/tests/ProxyHandshakeTests.swift -o build/proxy-handshake
 	build/proxy-handshake

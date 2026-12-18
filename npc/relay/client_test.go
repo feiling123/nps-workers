@@ -28,6 +28,10 @@ type testServer struct {
 	frames   chan Frame
 	pongs    chan []byte
 	path     string // 期望的升级请求路径（默认 /relay）
+	// 握手消息携带的 protocol 值（默认 handshakeProtocol；空串省略字段，
+	// 用于 BUG-04 缺版本或错版本场景）。
+	challengeProtocol string
+	welcomeProtocol   string
 }
 
 func startRelayServer(t *testing.T, key []byte) *testServer {
@@ -57,15 +61,37 @@ func newRelayServer(t *testing.T, key []byte, listener net.Listener) *testServer
 	return newRelayServerAt(t, key, listener, "/relay")
 }
 
+// startRelayServerVersion 在回环启动指定握手协议版本的中继（BUG-04：
+// 空串表示省略 protocol 字段，模拟缺版本或错版本端）。
+func startRelayServerVersion(t *testing.T, key []byte, challengeProtocol, welcomeProtocol string) *testServer {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return newRelayServerVersion(t, key, listener, "/relay", challengeProtocol, welcomeProtocol)
+}
+
+// newRelayServerAt 在给定监听器上启动期望指定升级路径的测试中继；
+// 握手协议版本取默认 handshakeProtocol。
 func newRelayServerAt(t *testing.T, key []byte, listener net.Listener, path string) *testServer {
 	t.Helper()
+	return newRelayServerVersion(t, key, listener, path, handshakeProtocol, handshakeProtocol)
+}
+
+// newRelayServerVersion 与 newRelayServerAt 相同，但可指定 challenge 与
+// welcome 携带的 protocol 值（空串省略字段）。
+func newRelayServerVersion(t *testing.T, key []byte, listener net.Listener, path, challengeProtocol, welcomeProtocol string) *testServer {
+	t.Helper()
 	server := &testServer{
-		t:        t,
-		key:      key,
-		listener: listener,
-		frames:   make(chan Frame, 256),
-		pongs:    make(chan []byte, 8),
-		path:     path,
+		t:                 t,
+		key:               key,
+		listener:          listener,
+		frames:            make(chan Frame, 256),
+		pongs:             make(chan []byte, 8),
+		path:              path,
+		challengeProtocol: challengeProtocol,
+		welcomeProtocol:   welcomeProtocol,
 	}
 	t.Cleanup(func() {
 		listener.Close()
@@ -117,10 +143,14 @@ func (s *testServer) serve() {
 		s.t.Errorf("生成挑战失败: %v", err)
 		return
 	}
-	challengeJSON, _ := json.Marshal(map[string]string{
+	challenge := map[string]string{
 		"type":      "challenge",
 		"challenge": base64.StdEncoding.EncodeToString(nonce),
-	})
+	}
+	if s.challengeProtocol != "" {
+		challenge["protocol"] = s.challengeProtocol
+	}
+	challengeJSON, _ := json.Marshal(challenge)
 	if err := s.writeFrame(true, opText, false, challengeJSON); err != nil {
 		s.t.Errorf("发送挑战失败: %v", err)
 		return
@@ -131,7 +161,12 @@ func (s *testServer) serve() {
 		s.conn.Close()
 		return
 	}
-	if err := s.writeFrame(true, opText, false, []byte(`{"type":"welcome","role":"npc"}`)); err != nil {
+	welcome := map[string]string{"type": "welcome", "role": "npc"}
+	if s.welcomeProtocol != "" {
+		welcome["protocol"] = s.welcomeProtocol
+	}
+	welcomeJSON, _ := json.Marshal(welcome)
+	if err := s.writeFrame(true, opText, false, welcomeJSON); err != nil {
 		s.t.Errorf("发送握手结果失败: %v", err)
 		return
 	}
@@ -734,5 +769,28 @@ func TestClientOpenTarget(t *testing.T) {
 	server.send(Frame{StreamID: 20, Flags: FlagData, Payload: []byte("payload")})
 	if event := expectEvent(t, client, 500*time.Millisecond, EventData); event.Target != "" {
 		t.Fatalf("非 OPEN 事件 Target 应为空: %q", event.Target)
+	}
+}
+
+// TestClientHandshakeProtocolVersion BUG-04：challenge 或 welcome 缺少
+// protocol 或版本不为 nps/2 时，握手以明确的版本不兼容错误失败。
+func TestClientHandshakeProtocolVersion(t *testing.T) {
+	cases := []struct {
+		name             string
+		challengeVersion string
+		welcomeVersion   string
+	}{
+		{"challenge 缺 protocol", "", handshakeProtocol},
+		{"challenge 旧版本", "nps/1", handshakeProtocol},
+		{"welcome 缺 protocol", handshakeProtocol, ""},
+		{"welcome 旧版本", handshakeProtocol, "nps/1"},
+	}
+	for _, c := range cases {
+		server := startRelayServerVersion(t, []byte("version-key"), c.challengeVersion, c.welcomeVersion)
+		_, err := Dial(context.Background(), server.address(), "", []byte("version-key"),
+			Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: time.Second})
+		if err == nil || !errors.Is(err, ErrHandshake) || !strings.Contains(err.Error(), "不兼容") {
+			t.Fatalf("%s：应报版本不兼容的握手错误，得到 %v", c.name, err)
+		}
 	}
 }

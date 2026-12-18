@@ -104,10 +104,12 @@ async function register(mf, material) {
 async function answerChallenge(ws, fingerprint) {
   const challenge = JSON.parse(await nextText(ws));
   assert.equal(challenge.type, 'challenge');
+  assert.equal(challenge.protocol, 'nps/2');
   const answer = await hmac(fromHex(fingerprint), fromBase64(challenge.challenge));
-  ws.send(JSON.stringify({type: 'response', response: toBase64(answer)}));
+  ws.send(JSON.stringify({type: 'response', protocol: 'nps/2', response: toBase64(answer)}));
   const welcome = JSON.parse(await nextText(ws));
   assert.equal(welcome.type, 'welcome');
+  assert.equal(welcome.protocol, 'nps/2');
   return welcome;
 }
 async function pair(mf, material) {
@@ -242,7 +244,7 @@ test('wrong material, unregistered devices and protocol violations fail closed',
     const challenge = JSON.parse(await nextText(impostor));
     assert.equal(challenge.type, 'challenge');
     const wrong = await hmac(crypto.getRandomValues(new Uint8Array(32)), fromBase64(challenge.challenge));
-    impostor.send(JSON.stringify({type: 'response', response: toBase64(wrong)}));
+    impostor.send(JSON.stringify({type: 'response', protocol: 'nps/2', response: toBase64(wrong)}));
     assert.equal(JSON.parse(await nextText(impostor)).type, 'denied');
     assert.equal((await impostorClosed).code, 4001);
     // Unregistered device: no secret on record, the handshake cannot succeed.
@@ -251,7 +253,7 @@ test('wrong material, unregistered devices and protocol violations fail closed',
     const strangerClosed = withTimeout(onceClose(strangerSocket), 5000, 'stranger close');
     const strangerChallenge = JSON.parse(await nextText(strangerSocket));
     const answer = await hmac(fromHex(stranger.fingerprint), fromBase64(strangerChallenge.challenge));
-    strangerSocket.send(JSON.stringify({type: 'response', response: toBase64(answer)}));
+    strangerSocket.send(JSON.stringify({type: 'response', protocol: 'nps/2', response: toBase64(answer)}));
     assert.equal(JSON.parse(await nextText(strangerSocket)).type, 'denied');
     assert.equal((await strangerClosed).code, 4001);
     // Binary frames before the welcome are a protocol violation.
@@ -268,6 +270,42 @@ test('wrong material, unregistered devices and protocol violations fail closed',
     assert.equal(busy.status, 409);
     second.close();
     holder.close();
+  } finally { await mf.dispose(); }
+});
+
+test('handshakes without the nps/2 protocol are denied as incompatible', async () => {
+  const mf = makeRelay();
+  try {
+    const material = await syntheticDevice();
+    await register(mf, material);
+    // A missing, outdated or wrongly typed protocol string rejects the
+    // unauthenticated connection without any downgrade.
+    for (const protocol of [undefined, 'nps/1', 2, null]) {
+      const mac = await connect(mf, material.device_id, 'mac');
+      const closed = withTimeout(onceClose(mac), 5000, 'incompatible close');
+      const challenge = JSON.parse(await nextText(mac));
+      assert.equal(challenge.protocol, 'nps/2');
+      const proof = await hmac(fromHex(material.fingerprint), fromBase64(challenge.challenge));
+      mac.send(JSON.stringify({type: 'response', response: toBase64(proof), ...(protocol === undefined ? {} : {protocol})}));
+      const denied = JSON.parse(await nextText(mac));
+      assert.equal(denied.type, 'denied');
+      assert.equal(denied.reason, 'incompatible');
+      assert.equal((await closed).code, 4001);
+    }
+    // With the right protocol, wrong credentials still fail on the credentials alone.
+    const impostor = await connect(mf, material.device_id, 'mac');
+    const impostorClosed = withTimeout(onceClose(impostor), 5000, 'denied close');
+    const challenge = JSON.parse(await nextText(impostor));
+    const wrong = await hmac(crypto.getRandomValues(new Uint8Array(32)), fromBase64(challenge.challenge));
+    impostor.send(JSON.stringify({type: 'response', protocol: 'nps/2', response: toBase64(wrong)}));
+    const denial = JSON.parse(await nextText(impostor));
+    assert.equal(denial.type, 'denied');
+    assert.equal(denial.reason, undefined);
+    assert.equal((await impostorClosed).code, 4001);
+    // A compatible handshake still succeeds and the welcome carries the version.
+    const good = await connect(mf, material.device_id, 'mac');
+    const welcome = await answerChallenge(good, material.fingerprint);
+    assert.equal(welcome.protocol, 'nps/2');
   } finally { await mf.dispose(); }
 });
 
@@ -496,8 +534,8 @@ async function expectDenied(mf, id, secret) {
   const ws = await connect(mf, id, 'npc');
   const challenge = JSON.parse(await nextText(ws));
   const proof = await hmac(fromHex(secret), fromBase64(challenge.challenge));
-  ws.send(JSON.stringify({type:'response', response:toBase64(proof)}));
-  assert.equal(JSON.parse(await nextText(ws)).type, 'denied');
+  ws.send(JSON.stringify({type:'response', protocol:'nps/2', response:toBase64(proof)}));
+  assert.deepEqual(JSON.parse(await nextText(ws)), {type:'denied'});
 }
 
 test('admin requires a provisioned owner and rejects malformed metadata', async () => {

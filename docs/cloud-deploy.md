@@ -11,7 +11,7 @@
 ## 方式 A：Deploy Button（浏览器内完成，免本机工具）
 
 1. 推送后打开部署页（占位符替换为实际仓库；README 部署段有同名按钮）：
-   `open "https://deploy.workers.cloudflare.com/?url=https://github.com/<你的用户名>/<仓库名>"`
+   `open "https://deploy.workers.cloudflare.com/?url=https://github.com/feiling123/nps-workers"`
 2. 按 Cloudflare 页面引导登录账号并确认部署。部署内容即根 `wrangler.jsonc`：`cloud/relay/index.mjs` 入口、`RelayRoom`/`DeviceIndex` 两个 Durable Object、`v1`/`v2` 迁移。
 3. 记录部署输出中的 workers.dev 域名（形如 `https://nps-relay.example.workers.dev`，示例）。
 4. 快速检查：浏览器访问 `https://<域名>/`，应见落地页（内置说明页，或 `PAGE_HTML`/`PAGE_TARGET` 所配页面）。

@@ -120,7 +120,12 @@ final class ProxyController: ObservableObject, Identifiable {
         let proxy: LoopbackProxy
         do {
             // R12G：把 SOCKS5/HTTP CONNECT 解析出的目标随 OPEN 帧发给 NPC 按流拨号。
-            proxy = try LoopbackProxy(port: port, backend: { target in relay.openStream(target: target) })
+            proxy = try LoopbackProxy(port: port, onTimeout: { [weak self] timeout in
+                DispatchQueue.main.async {
+                    guard let self, self.generation == expected, self.running else { return }
+                    self.append(timeout.message)
+                }
+            }, backend: { target in relay.openStream(target: target) })
         } catch {
             relay.close()
             startDidFail(error, generation: expected)
@@ -129,8 +134,8 @@ final class ProxyController: ObservableObject, Identifiable {
         self.relay = relay
         self.proxy = proxy
         // 成功激活后注册弱引用关闭回调；已断开时 RelayClient 也会立即通知。
-        relay.setCloseHandler { [weak self] in
-            DispatchQueue.main.async { self?.relayDidClose(generation: expected) }
+        relay.setCloseHandler { [weak self] reason in
+            DispatchQueue.main.async { self?.relayDidClose(generation: expected, reason: reason) }
         }
         starting = false
         running = true
@@ -149,7 +154,7 @@ final class ProxyController: ObservableObject, Identifiable {
     }
 
     /// 中继意外断开（回调可能在任意线程）：回主线程校验代次并清理监听。
-    private func relayDidClose(generation closed: Int) {
+    private func relayDidClose(generation closed: Int, reason: RelayTermination) {
         guard closed == generation, starting || running else { return }
         proxy?.stop()
         proxy = nil
@@ -157,8 +162,9 @@ final class ProxyController: ObservableObject, Identifiable {
         starting = false
         running = false
         listenPort = 0
-        statusText = "中继已断开"
-        append("中继连接已断开，监听已停止。")
+        if reason == .revoked { keyHex = "" }
+        statusText = reason.message
+        append(reason.message)
     }
 
     /// 停止代理入口；启动中调用即取消本次连接（迟到回调按代次拒绝并清理）。
@@ -241,17 +247,14 @@ final class ProxyController: ObservableObject, Identifiable {
 final class EchoTunnel: TunnelConnection {
     private let lock = NSLock()
     private var closed = false
-    private var buffer = Data()
+    private let inbox = RelayInbox(budget: RelayReceiveBudget(bytes: RelayInbox.maximum))
     private let signal = DispatchSemaphore(value: 0)
 
     func read(max: Int) -> Data? {
         while true {
             lock.lock()
             if closed { lock.unlock(); return nil }
-            if !buffer.isEmpty {
-                let count = Swift.min(max, buffer.count)
-                let chunk = Data(buffer.prefix(count))
-                buffer.removeFirst(count)
+            if let chunk = inbox.take(max) {
                 lock.unlock()
                 return chunk
             }
@@ -264,10 +267,11 @@ final class EchoTunnel: TunnelConnection {
     func write(_ data: Data) -> Bool {
         lock.lock()
         if closed { lock.unlock(); return false }
-        buffer += data
+        let accepted = inbox.append(data)
+        if !accepted { closed = true }
         lock.unlock()
         signal.signal()
-        return true
+        return accepted
     }
 
     func close() {

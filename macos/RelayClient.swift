@@ -7,6 +7,7 @@ enum RelayClientError: Error, Equatable, LocalizedError {
     case badMaterial
     case upgradeFailed(String)
     case handshakeTimeout
+    case incompatible
     case denied
     case npcUnavailable
     case capacity
@@ -16,10 +17,97 @@ enum RelayClientError: Error, Equatable, LocalizedError {
         case .badMaterial: return "中继参数非法：密钥应为 32 字节，device_id 为 32 位小写十六进制。"
         case .upgradeFailed(let detail): return "中继 WebSocket 升级失败：\(detail)"
         case .handshakeTimeout: return "中继握手超时。"
+        case .incompatible: return "中继协议版本不兼容，已拒绝连接。请核对三端版本。"
         case .denied: return "中继握手被拒绝：指纹校验未通过。"
         case .capacity: return "此设备的两条 Mac 连接已被占用，请先停止其中一条。"
         case .npcUnavailable: return "设备离线或中继未确认设备在线，请检查 NPC 与中继版本。"
         }
+    }
+}
+
+/// 防止旧版本忽略新消息的语义。版本检查不替代设备认证。
+struct RelayHandshakeGate {
+    static let version = "nps/2"
+    private var expected: String? = "challenge"
+
+    mutating func check(_ type: String, _ fields: [String: Any]) throws {
+        if type == "denied" {
+            throw fields["reason"] as? String == "incompatible"
+                ? RelayClientError.incompatible : RelayClientError.denied
+        }
+        guard fields["protocol"] as? String == Self.version else { throw RelayClientError.incompatible }
+        guard type == expected else { throw RelayClientError.denied }
+        expected = type == "challenge" ? "welcome" : nil
+    }
+}
+
+enum RelayTermination {
+    case disconnected, revoked, idle, limit, readTimeout
+
+    init(closePayload: Data) {
+        switch Array(closePayload.prefix(2)) {
+        case [0x0f, 0xa3]: self = .revoked  // 4003
+        case [0x0f, 0xa0]: self = .idle     // 4000
+        default: self = .disconnected
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .revoked: return "设备授权已撤销或密钥已轮换，旧密钥已清除。"
+        case .idle: return "中继已因空闲超时关闭。请核对设备状态后手动启动。"
+        case .readTimeout: return "等待中继响应超时，已停止监听。请核对设备状态后手动启动。"
+        case .limit: return "中继接收数据超过安全上限，已停止监听。"
+        case .disconnected: return "中继已断开，监听已停止。请核对设备状态后手动启动。"
+        }
+    }
+}
+
+/// 只统计尚未读取的字节。共用预算可防止许多小流分别占满单流额度。
+final class RelayReceiveBudget {
+    private let lock = NSLock()
+    private var available: Int
+    init(bytes: Int = 8 << 20) { available = bytes }
+
+    func reserve(_ bytes: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard bytes >= 0, bytes <= available else { return false }
+        available -= bytes
+        return true
+    }
+
+    func release(_ bytes: Int) {
+        lock.lock()
+        available += bytes
+        lock.unlock()
+    }
+}
+
+/// 调用方持有流锁。超限立即丢弃整个积压，禁止向调用方交付残缺的内容。
+final class RelayInbox {
+    static let maximum = 1 << 20
+    private let budget: RelayReceiveBudget
+    private var pending = Data()
+    init(budget: RelayReceiveBudget) { self.budget = budget }
+    deinit { budget.release(pending.count) }
+
+    func append(_ data: Data) -> Bool {
+        guard data.count <= Self.maximum - pending.count, budget.reserve(data.count) else {
+            budget.release(pending.count)
+            pending = Data()
+            return false
+        }
+        pending += data
+        return true
+    }
+
+    func take(_ maximum: Int) -> Data? {
+        guard !pending.isEmpty else { return nil }
+        let chunk = Data(pending.prefix(maximum))
+        pending.removeFirst(chunk.count)
+        budget.release(chunk.count)
+        return chunk
     }
 }
 
@@ -92,15 +180,20 @@ final class RelayClient {
     private let deviceID: String
     private let fingerprint: Data
     private let writerQueue = DispatchQueue(label: "nps.relay.writer")
+    private static let maximumStreams = 128
     private let streamsLock = NSLock()
     private var streams: [UInt32: RelayStream] = [:]
+    fileprivate let receiveBudget = RelayReceiveBudget()
     private var nextStreamID: UInt32 = 1
     private let authSemaphore = DispatchSemaphore(value: 0)
     private let stateLock = NSLock()
     private var authed = false
     private var alive = true
     private var npcOnline = false
-    private var closeHandler: (() -> Void)?
+    private var closeHandler: ((RelayTermination) -> Void)?
+    private var termination = RelayTermination.disconnected
+    private var gate = RelayHandshakeGate()
+    private var handshakeError = RelayClientError.denied
     private var heartbeatTimer: DispatchSourceTimer?
 
     /// 连接中继并完成升级与握手；失败即抛错并关闭连接。
@@ -131,10 +224,11 @@ final class RelayClient {
             stateLock.lock()
             let authedNow = authed && alive
             let online = npcOnline
+            let failure = handshakeError
             stateLock.unlock()
             guard authedNow else {
                 close()
-                throw RelayClientError.denied
+                throw failure
             }
             guard online else {
                 close()
@@ -150,12 +244,13 @@ final class RelayClient {
     var device: String { deviceID }
 
     /// 注册与断线可能同时发生。回调始终在锁外运行。
-    func setCloseHandler(_ handler: @escaping () -> Void) {
+    func setCloseHandler(_ handler: @escaping (RelayTermination) -> Void) {
         stateLock.lock()
         let disconnected = !alive
+        let reason = termination
         if !disconnected { closeHandler = handler }
         stateLock.unlock()
-        if disconnected { handler() }
+        if disconnected { handler(reason) }
     }
 
     /// R12G：OPEN 载荷目标编码 `host:port`（UTF-8）。host 含“:”（IPv6）
@@ -177,7 +272,7 @@ final class RelayClient {
     func openStream(target: ProxyHandshake.Target) -> RelayStream? {
         guard let payload = Self.openPayload(for: target) else { return nil }
         streamsLock.lock()
-        guard nextStreamID != 0 else { streamsLock.unlock(); return nil }
+        guard nextStreamID != 0, streams.count < Self.maximumStreams else { streamsLock.unlock(); return nil }
         let streamID = nextStreamID
         nextStreamID &+= 1
         let stream = RelayStream(client: self, streamID: streamID)
@@ -211,10 +306,11 @@ final class RelayClient {
     }
 
     /// 关闭整条链路并结束全部流。
-    func close() {
+    func close(reason: RelayTermination = .disconnected) {
         stateLock.lock()
         guard alive else { stateLock.unlock(); return }
         alive = false
+        termination = reason
         let notify = closeHandler
         closeHandler = nil
         let timer = heartbeatTimer
@@ -228,7 +324,7 @@ final class RelayClient {
         streams.removeAll()
         streamsLock.unlock()
         for stream in current.values { stream.finish() }
-        notify?()
+        notify?(reason)
     }
 
     // MARK: WebSocket 传输
@@ -257,6 +353,9 @@ final class RelayClient {
         var head = Data()
         while let chunk = socket.read(max: 4096) {
             head += chunk
+            guard head.count <= 64 * 1024 else {
+                throw RelayClientError.upgradeFailed("响应头超过安全上限")
+            }
             if let range = head.range(of: Data("\r\n\r\n".utf8)) {
                 let text = String(decoding: head[..<range.lowerBound], as: UTF8.self)
                 Self.debug("升级应答：\(text.prefix(120))")
@@ -298,7 +397,7 @@ final class RelayClient {
             guard running, let chunk = socket.read(max: 64 * 1024) else { break }
             pending += chunk
         }
-        close()
+        close(reason: socket.overflowed ? .limit : socket.readTimedOut ? .readTimeout : .disconnected)
     }
 
     /// 解析并分发缓冲区内全部完整 WS 帧；返回 false 表示协议非法。
@@ -312,6 +411,11 @@ final class RelayClient {
                 return false
             case .ok(let fin, let opcode, let payload, let consumed):
                 pending.removeFirst(consumed)
+                if opcode == 0, let current = assembled,
+                   payload.count > RelayInbox.maximum - current.data.count {
+                    close(reason: .limit)
+                    return false
+                }
                 if fin {
                     if opcode == 0x0, let current = assembled {
                         handleCompleteMessage(opcode: current.opcode, payload: current.data + payload)
@@ -363,7 +467,7 @@ final class RelayClient {
                 length = length << 8 | Int(data[data.index(data.startIndex, offsetBy: offset)])
                 offset += 1
             }
-            guard length <= 1 << 20 else { return .bad }
+            guard (0...RelayInbox.maximum).contains(length) else { return .bad }
         }
         guard data.count >= offset + length else { return .incomplete }
         let payload = Data(data[data.index(data.startIndex, offsetBy: offset)
@@ -385,8 +489,7 @@ final class RelayClient {
         case 0xA:
             break
         case 0x8:
-            Self.debug("收到 Close：\(String(decoding: payload, as: UTF8.self))")
-            close()
+            close(reason: RelayTermination(closePayload: payload))
         default:
             close()
         }
@@ -396,18 +499,26 @@ final class RelayClient {
         stateLock.lock()
         let alreadyAuthed = authed
         stateLock.unlock()
-        Self.debug("文本消息：\(String(decoding: payload, as: UTF8.self).prefix(160))")
         guard !alreadyAuthed,
               let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
               let type = object["type"] as? String else { close(); return }
+        do {
+            try gate.check(type, object)
+        } catch {
+            stateLock.lock()
+            handshakeError = error as? RelayClientError ?? .denied
+            stateLock.unlock()
+            close()
+            return
+        }
         switch type {
         case "challenge":
             guard let challenge = (object["challenge"] as? String).flatMap({ Data(base64Encoded: $0) }),
                   challenge.count == 32 else { close(); return }
             let answer = HMAC<SHA256>.authenticationCode(for: challenge, using: SymmetricKey(data: fingerprint))
-            let response: [String: String] = ["type": "response", "response": Data(answer).base64EncodedString()]
+            let response = ["type": "response", "protocol": RelayHandshakeGate.version,
+                            "response": Data(answer).base64EncodedString()]
             if let encoded = try? JSONSerialization.data(withJSONObject: response) {
-                Self.debug("发送应答：\(String(decoding: encoded, as: UTF8.self))")
                 sendWSMessage(opcode: 0x1, payload: encoded)
             }
         case "welcome":
@@ -420,8 +531,6 @@ final class RelayClient {
             authed = true
             npcOnline = object["npcOnline"] as? Bool == true
             stateLock.unlock()
-            authSemaphore.signal()
-        case "denied":
             authSemaphore.signal()
         default:
             close()
@@ -514,10 +623,11 @@ final class RelayClient {
 /// 中继虚拟流：实现 TunnelConnection 的阻塞读写语义。
 /// write 分帧经 RelayClient 发 DATA；read 等待对端 DATA；CLOSE/RESET 即终结。
 final class RelayStream: TunnelConnection {
+    private(set) var readTimedOut = false
     private weak var client: RelayClient?
     let streamID: UInt32
     private let lock = NSLock()
-    private var buffer = Data()
+    private let inbox: RelayInbox
     private var closed = false
     private let signal = DispatchSemaphore(value: 0)
     private let ready = DispatchSemaphore(value: 0)
@@ -540,15 +650,14 @@ final class RelayStream: TunnelConnection {
     init(client: RelayClient, streamID: UInt32) {
         self.client = client
         self.streamID = streamID
+        self.inbox = RelayInbox(budget: client.receiveBudget)
     }
 
     func read(max: Int = 65536) -> Data? {
+        readTimedOut = false
         while true {
             lock.lock()
-            if !buffer.isEmpty {
-                let count = Swift.min(max, buffer.count)
-                let chunk = Data(buffer.prefix(count))
-                buffer.removeFirst(count)
+            if let chunk = inbox.take(max) {
                 lock.unlock()
                 return chunk
             }
@@ -556,7 +665,10 @@ final class RelayStream: TunnelConnection {
             lock.unlock()
             if finished { return nil }
             // 等待新数据；多次信号与合并读之间不会错配（等待后重新检查缓冲）。
-            guard signal.wait(timeout: .now() + 16) == .success else { return nil }
+            guard signal.wait(timeout: .now() + 16) == .success else {
+                readTimedOut = true
+                return nil
+            }
         }
     }
 
@@ -580,10 +692,17 @@ final class RelayStream: TunnelConnection {
     }
 
     fileprivate func incoming(_ data: Data) {
+        guard !data.isEmpty else { return }
         lock.lock()
-        buffer += data
+        guard !closed else { lock.unlock(); return }
+        let accepted = inbox.append(data)
+        if !accepted { closed = true }
         lock.unlock()
         signal.signal()
+        if !accepted {
+            ready.signal()
+            client?.closeStream(streamID)
+        }
     }
 
     fileprivate func finish() {

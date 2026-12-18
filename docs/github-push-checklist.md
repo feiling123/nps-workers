@@ -6,14 +6,9 @@
 
 ## 必须人工处理（推送前）
 
-1. **Deploy Button 链接（共两处，需同步）**
-   - README.md「一键部署中继到 Cloudflare（Deploy Button）」一节的按钮
-     链接：`https://github.com/<你的用户名>/nps-workers`（行内标记
-     `<你的用户名>`）。
-   - docs/cloud-deploy.md「方式 A」第 1 步部署页 URL：
-     `https://github.com/<你的用户名>/<仓库名>`（行内标记
-     `<你的用户名>/<仓库名>`）。
-   - 若实际仓库名不是 `nps-workers`，两处都要替换并保持一致。
+1. ~~**Deploy Button 链接（共两处，已同步为 feiling123/nps-workers）**~~
+   - README.md 按钮链接与 docs/cloud-deploy.md 方式 A 部署页 URL
+     已于推送前替换为实际仓库地址。
 2. **macos/build.sh 中继地址**：默认 `127.0.0.1`（本机联调用）。面向真实
    中继需重编：`RELAY_HOST=<真实中继域名> sh macos/build.sh`（非回环默认
    TLS）；自定义路径时改用完整 URL 注入

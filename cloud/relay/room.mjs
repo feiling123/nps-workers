@@ -11,7 +11,10 @@
 // RESET and never creates the stream. One authenticated mac leaving, failing
 // its handshake or timing out resets only its own streams and leaves the npc
 // and the other mac running; an authenticated npc leaving and revoke or
-// rotation still close every side at once.
+// rotation still close every side at once. The handshake requires the string
+// protocol "nps/2" in the response; a missing, mistyped or outdated value
+// denies that unauthenticated connection as incompatible without any
+// downgrade, while the HMAC credential check stays unchanged.
 import {DurableObject} from 'cloudflare:workers';
 import {encodeFrame, decodeFrame, FLAGS} from './frames.mjs';
 import {indexFor} from './device-index.mjs';
@@ -119,7 +122,7 @@ export class RelayRoom extends DurableObject {
     });
     server.addEventListener('close', () => this.drop(side, 1000, 'closed'));
     server.addEventListener('error', () => this.drop(side, 1011, 'error'));
-    server.send(JSON.stringify({type: 'challenge', challenge: toBase64(side.challenge)}));
+    server.send(JSON.stringify({type: 'challenge', protocol: 'nps/2', challenge: toBase64(side.challenge)}));
     this.arm();
     return new Response(null, {status: 101, webSocket: client});
   }
@@ -173,6 +176,14 @@ export class RelayRoom extends DurableObject {
     if (typeof message !== 'object' || message === null || message.type !== 'response' || typeof message.response !== 'string') {
       throw new Error('bad handshake message');
     }
+    // BUG-04: strict nps/2 compatibility, no downgrade. A missing, wrong-typed
+    // or outdated protocol string rejects only this unauthenticated
+    // connection; the credential check below stays unchanged.
+    if (message.protocol !== 'nps/2') {
+      side.socket.send(JSON.stringify({type: 'denied', reason: 'incompatible'}));
+      this.drop(side, 4001, 'denied');
+      return;
+    }
     let answer = null;
     try { answer = fromBase64(message.response); } catch { /* denied below */ }
     let secret;
@@ -197,7 +208,7 @@ export class RelayRoom extends DurableObject {
       if (this.env.ADMIN_KEY && side.role === 'npc') this.state.waitUntil(this.storage().put('lastNpc', side.lastSeen));
       // The mac welcome reports whether the npc side is online and where the
       // mac starts numbering its own streams.
-      const welcome = {type: 'welcome', role: side.role};
+      const welcome = {type: 'welcome', protocol: 'nps/2', role: side.role};
       if (side.role !== 'npc') {
         welcome.role = 'mac';
         welcome.npcOnline = this.alive(this.sides.get('npc'));

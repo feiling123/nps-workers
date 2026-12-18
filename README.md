@@ -48,7 +48,7 @@ macOS 按 ⌘O 可打开设备状态报告窗口，导入 [本地 Worker 的只�
 
 代码推送到 GitHub 后，用 Cloudflare 官方 Deploy Button 一键部署中继 Worker（浏览器内完成登录与部署，无需本机安装任何工具）。前置条件、命令行方式、`ADMIN_KEY` 启用与部署后验收见[云部署指南](docs/cloud-deploy.md)：
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/<你的用户名>/nps-workers)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/feiling123/nps-workers)
 
 - 部署内容：`cloud/relay` 的 relay-v1 中继（DO 双端转发、HMAC 挑战应答、心跳 5 秒/15 秒空闲拆房）；配置在仓库根目录 `wrangler.jsonc`。
 - **默认页面**可用 `vars.PAGE_HTML` 返回指定 HTML，或用 `vars.PAGE_TARGET` 转发到指定域名。转发时去除 Host、Authorization、Proxy-Authorization、Cookie 和 CF-Access-Jwt-Assertion，不跟随重定向。`/admin` 和 `/internal` 路径保留给管理功能，不能转给默认页面。两项留空将返回内置说明页。

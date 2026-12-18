@@ -336,9 +336,9 @@ final class RelayOpenStub {
         try Self.send(client, Data(upgrade.utf8))
         let challenge = Data(repeating: 0, count: 32).base64EncodedString()
         try Self.send(client, Self.frame(opcode: 0x1,
-            payload: Data("{\"type\":\"challenge\",\"challenge\":\"\(challenge)\"}".utf8)))
+            payload: Data("{\"type\":\"challenge\",\"protocol\":\"nps/2\",\"challenge\":\"\(challenge)\"}".utf8)))
         _ = try Self.readFrame(client) // 客户端 HMAC 应答，仅消费不校验。
-        let welcome = "{\"type\":\"welcome\",\"firstStreamID\":1,\"npcOnline\":true}"
+        let welcome = "{\"type\":\"welcome\",\"protocol\":\"nps/2\",\"firstStreamID\":1,\"npcOnline\":true}"
         try Self.send(client, Self.frame(opcode: 0x1, payload: Data(welcome.utf8)))
         let open = try Self.readFrame(client)
         guard open.opcode == 0x2,

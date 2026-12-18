@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -31,28 +32,37 @@ func TestDeviceID(t *testing.T) {
 	}
 }
 
-// TestParseChallenge 挑战消息解析：合法、类型不符、坏 base64、长度不符。
+// TestParseChallenge 挑战消息解析：合法、类型不符、坏 base64、长度不符、
+// 缺版本或版本错误（BUG-04）。
 func TestParseChallenge(t *testing.T) {
 	challenge := bytes.Repeat([]byte{0xAB}, challengeSize)
 	valid, _ := json.Marshal(map[string]string{
 		"type":      "challenge",
+		"protocol":  handshakeProtocol,
 		"challenge": base64.StdEncoding.EncodeToString(challenge),
 	})
 	got, err := parseChallenge(valid)
 	if err != nil || !bytes.Equal(got, challenge) {
 		t.Fatalf("合法挑战应解析: %v", err)
 	}
+	validChallenge := base64.StdEncoding.EncodeToString(challenge)
 	for name, text := range map[string]string{
-		"类型不符":     `{"type":"response","response":"AAAA"}`,
-		"坏 JSON":   `{`,
-		"坏 base64": `{"type":"challenge","challenge":"!!!!"}`,
-		"无填充":      `{"type":"challenge","challenge":"AAAA"}`,
-		"长度不符":     `{"type":"challenge","challenge":"` + base64.StdEncoding.EncodeToString(make([]byte, 16)) + `"}`,
-		"空消息":      `{}`,
+		"类型不符":          `{"type":"response","response":"AAAA"}`,
+		"坏 JSON":        `{`,
+		"坏 base64":      `{"type":"challenge","protocol":"nps/2","challenge":"!!!!"}`,
+		"无填充":           `{"type":"challenge","protocol":"nps/2","challenge":"AAAA"}`,
+		"长度不符":          `{"type":"challenge","protocol":"nps/2","challenge":"` + base64.StdEncoding.EncodeToString(make([]byte, 16)) + `"}`,
+		"空消息":           `{}`,
+		"缺 protocol":    `{"type":"challenge","challenge":"` + validChallenge + `"}`,
+		"旧版本":           `{"type":"challenge","protocol":"nps/1","challenge":"` + validChallenge + `"}`,
+		"protocol 非字符串": `{"type":"challenge","protocol":2,"challenge":"` + validChallenge + `"}`,
 	} {
 		if _, err := parseChallenge([]byte(text)); err == nil {
 			t.Fatalf("%s 应报错", name)
 		}
+	}
+	if _, err := parseChallenge([]byte(`{"type":"challenge","challenge":"` + validChallenge + `"}`)); err == nil || !strings.Contains(err.Error(), "不兼容") {
+		t.Fatalf("缺 protocol 应报版本不兼容: %v", err)
 	}
 }
 
@@ -65,10 +75,14 @@ func TestHandshakeResponse(t *testing.T) {
 
 	var message struct {
 		Type     string `json:"type"`
+		Protocol string `json:"protocol"`
 		Response string `json:"response"`
 	}
 	if err := json.Unmarshal(response, &message); err != nil || message.Type != "response" {
 		t.Fatalf("应答应为 JSON type=response: %s %v", response, err)
+	}
+	if message.Protocol != handshakeProtocol {
+		t.Fatalf("应答应携带 protocol %q: %q", handshakeProtocol, message.Protocol)
 	}
 	answer, err := base64.StdEncoding.DecodeString(message.Response)
 	if err != nil || len(answer) != sha256.Size {
@@ -90,10 +104,20 @@ func TestHandshakeResponse(t *testing.T) {
 	if verifyResponse(key, challenge, tampered) {
 		t.Fatal("篡改的应答应失败")
 	}
+	// HMAC 正确但版本缺失或错误：对齐 worker 拒绝不兼容 response。
+	correct := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	missingProtocol, _ := json.Marshal(map[string]string{"type": "response", "response": correct})
+	if verifyResponse(key, challenge, missingProtocol) {
+		t.Fatal("缺 protocol 的应答应校验失败")
+	}
+	wrongProtocol, _ := json.Marshal(map[string]string{"type": "response", "protocol": "nps/1", "response": correct})
+	if verifyResponse(key, challenge, wrongProtocol) {
+		t.Fatal("版本错误的应答应校验失败")
+	}
 	for name, text := range map[string]string{
 		"非 JSON":   `not-json`,
 		"类型不符":     `{"type":"challenge"}`,
-		"坏 base64": `{"type":"response","response":"!!!!"}`,
+		"坏 base64": `{"type":"response","protocol":"nps/2","response":"!!!!"}`,
 		"空消息":      `{}`,
 	} {
 		if verifyResponse(key, challenge, []byte(text)) {
@@ -105,22 +129,29 @@ func TestHandshakeResponse(t *testing.T) {
 	}
 }
 
-// TestParseVerdict 裁决解析：welcome（含 role）、denied、其余非法。
+// TestParseVerdict 裁决解析：welcome（含 role 与 protocol）、denied（可
+// 无 protocol）、缺版本或旧版本的 welcome 报错、其余非法。
 func TestParseVerdict(t *testing.T) {
-	accepted, err := parseVerdict([]byte(`{"type":"welcome","role":"npc"}`))
+	accepted, err := parseVerdict([]byte(`{"type":"welcome","protocol":"nps/2","role":"npc"}`))
 	if err != nil || !accepted {
 		t.Fatalf("welcome 应通过: %v %v", accepted, err)
 	}
-	if accepted, err := parseVerdict([]byte(`{"type":"welcome"}`)); err != nil || !accepted {
+	if accepted, err := parseVerdict([]byte(`{"type":"welcome","protocol":"nps/2"}`)); err != nil || !accepted {
 		t.Fatalf("无 role 的 welcome 也应通过: %v %v", accepted, err)
 	}
 	if accepted, err := parseVerdict([]byte(`{"type":"denied"}`)); err != nil || accepted {
 		t.Fatalf("denied 应拒绝: %v %v", accepted, err)
 	}
+	if accepted, err := parseVerdict([]byte(`{"type":"denied","reason":"incompatible"}`)); err != nil || accepted {
+		t.Fatalf("带 reason 的 denied 也应拒绝: %v %v", accepted, err)
+	}
 	for name, text := range map[string]string{
-		"坏 JSON": `{`,
-		"未知类型":   `{"type":"error"}`,
-		"空消息":    `{}`,
+		"坏 JSON":                `{`,
+		"未知类型":                  `{"type":"error"}`,
+		"空消息":                   `{}`,
+		"welcome 缺 protocol":    `{"type":"welcome","role":"npc"}`,
+		"welcome 旧版本":           `{"type":"welcome","protocol":"nps/1"}`,
+		"welcome protocol 非字符串": `{"type":"welcome","protocol":2}`,
 	} {
 		if _, err := parseVerdict([]byte(text)); err == nil {
 			t.Fatalf("%s 应报错", name)

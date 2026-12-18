@@ -5,6 +5,8 @@ import Darwin
 /// （阻塞 read、尽力 write、幂等 close）。M2 的假后端与 M5 的 relay
 /// 虚拟流都实现本协议，代理入口层不感知差异。
 protocol TunnelConnection: AnyObject {
+    /// 仅由执行 read 的线程查询，超时与正常 EOF 分开记录。
+    var readTimedOut: Bool { get }
     /// 读取至多 max 字节；nil 表示关闭、错误或超时。
     func read(max: Int) -> Data?
     /// 尽力写完全部字节；失败返回 false。
@@ -14,10 +16,25 @@ protocol TunnelConnection: AnyObject {
     func close()
 }
 
+extension TunnelConnection {
+    var readTimedOut: Bool { false }
+}
+
+enum ProxyReadTimeout {
+    case local, remote
+    var message: String {
+        switch self {
+        case .local: return "本机应用读取超时，已关闭该连接。"
+        case .remote: return "等待中继数据超时，已关闭该连接。"
+        }
+    }
+}
+
 /// 阻塞式 TCP 连接封装：设置读写超时与 SO_NOSIGPIPE，供客户端侧、
 /// 假后端侧与测试客户端共用。read 返回 nil 表示对端关闭、出错或超时。
 final class TCPConnection: TunnelConnection {
     fileprivate let fd: Int32
+    private(set) var readTimedOut = false
 
     /// 连接本机回环端口；连接失败抛错。
     init(port: UInt16) throws {
@@ -54,6 +71,7 @@ final class TCPConnection: TunnelConnection {
     func read(max: Int = 64 * 1024) -> Data? {
         var chunk = [UInt8](repeating: 0, count: max)
         let received = recv(fd, &chunk, max, 0)
+        readTimedOut = received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)
         guard received > 0 else { return nil }
         return Data(chunk[0..<received])
     }
@@ -115,13 +133,16 @@ final class LoopbackProxy {
     private var stopped = false
     private var clients: [Int32: TCPConnection] = [:]
     private let backend: BackendFactory
+    private let onTimeout: (ProxyReadTimeout) -> Void
     private let acceptQueue = DispatchQueue(label: "nps.loopback.proxy")
 
     /// 绑定 127.0.0.1 并开始接受连接。port 为 0 时由系统随机分配端口；
     /// 非零时精确绑定该端口，端口已被占用时抛 LoopbackProxyError.portInUse
     /// （报错含端口号），不自动更换端口。
-    init(port requested: UInt16 = 0, backend: @escaping BackendFactory) throws {
+    init(port requested: UInt16 = 0, onTimeout: @escaping (ProxyReadTimeout) -> Void = { _ in },
+         backend: @escaping BackendFactory) throws {
         self.backend = backend
+        self.onTimeout = onTimeout
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw CocoaError(.fileReadUnknown) }
         var value: Int32 = 1
@@ -241,16 +262,18 @@ final class LoopbackProxy {
             }
             if failed { break }
         }
+        if client.readTimedOut { onTimeout(.local) }
         client.close()
         backendConnection?.close()
     }
 
     /// 后端 → 客户端回程转发线程；后端关闭后断开客户端。
     private func startReturnPump(from backend: TunnelConnection, to client: TCPConnection) {
-        DispatchQueue.global().async {
+        DispatchQueue.global().async { [onTimeout] in
             while let chunk = backend.read(max: 64 * 1024) {
                 guard client.write(chunk) else { break }
             }
+            if backend.readTimedOut { onTimeout(.remote) }
             backend.close()
             client.close()
         }

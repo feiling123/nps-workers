@@ -1,0 +1,1 @@
+只修改 macos/RelaySocket.swift 和新建 macos/tests/RelaySocketLimitTests.swift。BUG-06 防御性硬上限。给现有 NWConnection 接收端尚未读取 Data 设置 2 MiB 上限，超限立即关闭、清空并唤醒读取端。已关闭后拒收。保证锁安全，勿改传输、超时或重连。把容量判定与积压数据操作提取为可独立无网络测试的值类型，测试用 @main 离线断言边界、拒绝及清空。不要修改 RelayClient.swift 或其他文件。
