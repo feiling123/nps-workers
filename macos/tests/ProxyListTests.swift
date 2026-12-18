@@ -71,7 +71,10 @@ struct ProxyListTests {
         let c = list.items[2]
         a.keyHex = keyA
         check("合法端口与密钥通过", list.problem(for: a) == nil)
-        for bad in ["0", "65536", "abc", "", " 1080", "1080x", "１０８０"] {
+        // R12M：空端口视为默认 1080（合法）；其余非法值仍拒绝。
+        a.portText = ""
+        check("空端口默认 1080", list.problem(for: a) == nil)
+        for bad in ["0", "65536", "abc", " 1080", "1080x", "１０８０"] {
             a.portText = bad
             check("非法端口拒绝 \(bad)", list.problem(for: a) != nil)
         }

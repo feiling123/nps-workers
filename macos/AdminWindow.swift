@@ -21,6 +21,10 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var detailTab: AdminDetailTab = .device
     /// R12J补：钥匙串写入后触发视图刷新（keyStore 本身不可观察）。
     @Published private(set) var keyStoreRevision = 0
+    /// R12M：轮换后待自动启动的本机代理（record_id → 端口）。
+    @Published var pendingAutoStart: [String: UInt16] = [:]
+    /// R12M：代理页未建条目时的端口草稿（留空默认 1080）。
+    @Published var draftPort = ""
     /// R12J：设备密钥存取（演示/自检路径为内存版，不触真实钥匙串）。
     let keyStore: DeviceKeyStoring
     @Published private(set) var rows: [AdminSnapshot.Device] = []
@@ -72,6 +76,41 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     func bumpKeyStore() {
         keyStoreRevision &+= 1
         if let record = selection { fillProxyKeyFromStore(recordID: record) }
+    }
+
+    /// R12M：轮换密钥并自动启动本机代理（旧设备钥匙串无密时的一键路径）。
+    /// 轮换会断开当前 npc 连接并作废旧密钥，需用新密钥重编 npc。
+    func rotateAndStartProxy(_ device: AdminSnapshot.Device, port: UInt16) {
+        guard connected && !busy && !dialogOpen && !showingHistory else { return }
+        dialogOpen = true
+        defer { dialogOpen = false }
+        let prompt = NSAlert()
+        prompt.alertStyle = .warning
+        prompt.messageText = "轮换密钥并启动代理 · \(device.name)"
+        prompt.informativeText = "将签发新设备密钥（自动存入钥匙串并启动本机代理），旧密钥立即失效——设备上的 npc 需用新密钥重新编译部署。新密钥不会显示。"
+        prompt.addButton(withTitle: "取消")
+        prompt.addButton(withTitle: "轮换并启动")
+        guard prompt.runModal() == .alertSecondButtonReturn else { return }
+        pendingAutoStart[device.record_id] = port
+        perform { [self] in
+            return try await client.issue(token, replacing: device)
+        }
+    }
+
+    /// R12M：为设备创建/复用共享代理条目并启动（密钥来自轮换结果）。
+    private func startProxyForDevice(record: String, key: String, port: UInt16) {
+        let list = ProxyList.shared
+        let item: ProxyController
+        if let existing = list.items.first(where: { $0.keyHex == key }) {
+            item = existing
+        } else {
+            list.add()
+            guard let added = list.items.last else { return }
+            item = added
+        }
+        item.keyHex = key
+        item.portText = String(port)
+        list.start(item)
     }
 
     init(localPort: UInt16? = nil, adminPath: String = "/admin",
@@ -226,6 +265,11 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                     committed = writing
                     // R12J：签发/轮换成功即把 64hex 密钥存入钥匙串（账户 = record_id）。
                     if let key { keyStore.save(key: key.key, record: key.record_id) }
+                    // R12M：轮换后自动启动挂起的本机代理（用户全程不接触密钥字符串）。
+                    if let key, let port = pendingAutoStart[key.record_id] {
+                        pendingAutoStart[key.record_id] = nil
+                        startProxyForDevice(record: key.record_id, key: key.key, port: port)
+                    }
                 } catch AdminClient.Failure.stale {
                     try Task.checkCancellation()
                     notice = "设备已被另一端修改。本次更改未保存，请核对最新版本再操作。"
@@ -1000,172 +1044,238 @@ private struct ProxyTab: View {
     @ObservedObject var list: ProxyList
     let model: AdminWindow
 
+    /// R12M：主窗口按「侧栏选中设备」组织代理——不显示「代理 N」下拉与预填端口。
+    private var deviceItem: ProxyController? {
+        guard let device = model.selectedDevice else { return nil }
+        return list.items.first { $0.deviceID == device.device_id }
+    }
+
     var body: some View {
-        if list.items.isEmpty {
+        if let device = model.selectedDevice {
+            VStack(alignment: .leading, spacing: 12) {
+                DeviceProxyCard(device: device, item: deviceItem, list: list, model: model)
+                Spacer(minLength: 0)
+            }
+            .padding(4)
+        } else {
             VStack(spacing: 12) {
                 Image(systemName: "network")
                     .font(.system(size: 40)).foregroundStyle(.secondary)
-                Text("尚无本机代理。添加一条，把本机 SOCKS5/HTTP 出口指向设备。")
+                Text("从左侧选择设备后可开启本机代理。")
                     .foregroundStyle(.secondary)
-                Button {
-                    list.add()
-                } label: {
-                    Label("添加本机代理", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            VStack(alignment: .leading, spacing: 12) {
-                Picker("代理", selection: $list.selectedID) {
-                    ForEach(list.items) { item in
-                        Text("\(item.displayName) · 127.0.0.1:\(item.portText)")
-                            .lineLimit(1)
-                            .tag(Optional(item.id))
-                    }
-                }
-                .frame(maxWidth: 360)
-                if let item = list.selected {
-                    ProxyQuickCard(item: item, list: list, model: model)
-                }
-                Spacer(minLength: 0)
-            }
         }
     }
 }
 
-/// R12I：本机代理快捷卡：端口、密钥、启停与运行状态（复用 ProxyController/ProxyList 引擎）。
-/// R12J：可选用户名/密码、密钥来源提示与最近请求日志。
-private struct ProxyQuickCard: View {
-    @ObservedObject var item: ProxyController
+/// R12M：设备代理卡——按侧栏选中设备组织：钥匙串有密一键启动；无存密走
+/// 「轮换密钥并启动」（免输入）；手动粘贴为回退路径。表单 64pt 尾对齐标签列。
+private struct DeviceProxyCard: View {
+    let device: AdminSnapshot.Device
+    let item: ProxyController?
     @ObservedObject var list: ProxyList
-    let model: AdminWindow
+    @ObservedObject var model: AdminWindow
 
-    /// 选中设备在钥匙串中的密钥（无则 nil）。
-    private var storedKey: String? {
-        guard let device = model.selectedDevice else { return nil }
-        return model.keyStore.load(record: device.record_id)
-    }
-
-    /// 手动粘贴的合法密钥与钥匙串不同且已选中设备时可保存（老设备补录入）。
-    private var canSaveKey: Bool {
-        guard model.selectedDevice != nil,
-              ProxyController.parseKey(item.keyHex) != nil,
-              storedKey != item.keyHex else { return false }
-        return true
-    }
-
-    /// 侧栏选中变化或卡片出现时：字段为空且钥匙串有存则自动回填。
-    private func fillIfNeeded() {
-        guard item.keyHex.isEmpty, !item.busy,
-              let device = model.selectedDevice,
-              let key = model.keyStore.load(record: device.record_id) else { return }
-        item.keyHex = key
-    }
-
-    private var keySourceCaption: String {
-        if item.keyHex.isEmpty {
-            if let device = model.selectedDevice, storedKey == nil {
-                return "「\(device.name)」的密钥尚未存入钥匙串（旧版创建的设备）。粘贴一次并点「保存到钥匙串」，以后自动回填；密钥丢失则在「设备」页轮换后重编 npc。"
-            }
-            return "密钥来源：手动输入（可从钥匙串填充）"
-        }
-        if let stored = storedKey, item.keyHex == stored {
-            return "密钥来源：钥匙串（可手动覆盖）"
-        }
-        return "密钥来源：手动（粘贴后可保存到钥匙串）"
-    }
+    private var storedKey: String? { model.keyStore.load(record: device.record_id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .bottom, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("本机监听端口").font(.caption).foregroundStyle(.secondary)
-                    HStack(spacing: 4) {
-                        Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
-                        TextField("1080", text: $item.portText)
-                            .textFieldStyle(.roundedBorder)
-                            .frame(width: 90)
-                            .disabled(item.busy)
-                    }
+            HStack(alignment: .firstTextBaseline) {
+                Text(device.name).font(.headline)
+                Spacer()
+                if let item, item.running {
+                    Text("127.0.0.1:\(item.listenPort)").font(.system(.callout, design: .monospaced))
+                    Text("运行中").font(.callout).foregroundStyle(Color(nsColor: .systemGreen))
+                        .frame(width: 52, alignment: .trailing)
+                } else {
+                    Text("未启动").font(.callout).foregroundStyle(.secondary)
+                        .frame(width: 52, alignment: .trailing)
                 }
-                Button(item.busy ? "停止" : "启动") {
-                    if item.busy { item.stop() } else { list.start(item) }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(!item.busy && list.problem(for: item) != nil)
-                Spacer(minLength: 0)
             }
-            SecureField("粘贴此 NPC 的 64 位设备密钥", text: $item.keyHex)
-                .textFieldStyle(.roundedBorder)
-                .disabled(item.busy)
+            Divider()
+            if let item {
+                DeviceProxyItemCard(item: item, list: list, model: model, device: device)
+            } else {
+                noEntryControls
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+
+    @ViewBuilder
+    private var noEntryControls: some View {
+        formRow("监听端口") {
+            HStack(spacing: 4) {
+                Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
+                TextField("1080", text: $model.draftPort)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 84)
+                Text("留空默认 1080").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+        HStack(spacing: 12) {
+            if storedKey != nil {
+                Button("启动") { beginStart() }.buttonStyle(.borderedProminent)
+            } else {
+                Button("轮换密钥并启动") { rotateAndStart() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.connected || model.busy)
+            }
+            if model.connected {
+                Text("鉴权已由管理密钥完成；钥匙串无存档的旧设备用轮换补发。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+    }
+
+    private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .trailing)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func beginStart() {
+        list.add()
+        guard let item = list.items.last else { return }
+        item.keyHex = storedKey ?? ""
+        list.start(item)
+    }
+
+    private func rotateAndStart() {
+        let port = UInt16(model.draftPort) ?? 1080
+        model.rotateAndStartProxy(device, port: port)
+    }
+}
+
+/// R12M：已有条目的设备代理卡（绑定条目的端口/凭据/状态/日志）。
+private struct DeviceProxyItemCard: View {
+    @ObservedObject var item: ProxyController
+    @ObservedObject var list: ProxyList
+    let model: AdminWindow
+    let device: AdminSnapshot.Device
+
+    private var storedKey: String? { model.keyStore.load(record: device.record_id) }
+    private var readyKey: Bool {
+        if storedKey != nil { return true }
+        if let id = item.deviceID, id == device.device_id, !item.keyHex.isEmpty { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            formRow("监听端口") {
+                HStack(spacing: 4) {
+                    Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
+                    TextField("1080", text: $item.portText)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 84)
+                        .disabled(item.busy)
+                    Text("留空默认 1080").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            formRow("用户名") {
+                TextField("可选，留空即无鉴权", text: $item.username)
+                    .textFieldStyle(.roundedBorder).frame(width: 160).disabled(item.busy)
+            }
+            formRow("密码") {
+                SecureField("可选", text: $item.password)
+                    .textFieldStyle(.roundedBorder).frame(width: 160).disabled(item.busy)
+            }
+            HStack(spacing: 12) {
+                if item.busy {
+                    ProgressView().controlSize(.small)
+                    if item.running {
+                        Button("停止") { item.stop() }.buttonStyle(.borderedProminent)
+                    } else {
+                        Button("取消") { item.stop() }
+                    }
+                } else if readyKey {
+                    Button("启动") { if item.keyHex.isEmpty, let stored = storedKey { item.keyHex = stored }; list.start(item) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(list.problem(for: item) != nil)
+                } else {
+                    Button("轮换密钥并启动") {
+                        model.rotateAndStartProxy(device, port: item.requestedPort ?? 1080)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!model.connected || model.busy)
+                    DisclosureGroup("手动输入密钥") { manualKeyField }
+                }
+                Spacer()
+            }
             HStack(spacing: 10) {
-                if let stored = storedKey, item.keyHex != stored, !item.busy {
+                if let issue = list.problem(for: item), showIssue(issue) {
+                    Text(issue).font(.footnote).foregroundStyle(.orange)
+                } else if !item.statusText.isEmpty {
+                    Text(item.statusText).font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            if !item.entries.isEmpty { requestLog }
+        }
+    }
+
+    /// 端口留空不算错误（默认 1080 由 start 兜底）。
+    private func showIssue(_ issue: String) -> Bool {
+        !(issue.hasPrefix("端口") && item.portText.isEmpty)
+    }
+
+    @ViewBuilder
+    private var manualKeyField: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SecureField("粘贴此设备的 64 位设备密钥", text: $item.keyHex)
+                .textFieldStyle(.roundedBorder)
+            HStack(spacing: 10) {
+                if let stored = storedKey, item.keyHex != stored {
                     Button("从钥匙串填充") { item.keyHex = stored }
                 }
-                if canSaveKey, !item.busy {
+                if ProxyController.parseKey(item.keyHex) != nil, storedKey != item.keyHex {
                     Button("保存到钥匙串") {
-                        if let device = model.selectedDevice {
-                            model.keyStore.save(key: item.keyHex, record: device.record_id)
-                            model.bumpKeyStore()
-                        }
+                        model.keyStore.save(key: item.keyHex, record: device.record_id)
+                        model.bumpKeyStore()
                     }
                 }
-                if model.selectedDevice == nil && !item.busy {
-                    Text("保存需先在左侧选中对应设备").font(.caption2).foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
+                Spacer()
             }
             .buttonStyle(.link)
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("用户名（可选）").font(.caption).foregroundStyle(.secondary)
-                    TextField("留空即无鉴权", text: $item.username)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 150)
-                        .disabled(item.busy)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("密码（可选）").font(.caption).foregroundStyle(.secondary)
-                    SecureField("留空即无鉴权", text: $item.password)
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(item.busy)
-                }
-                Spacer(minLength: 0)
-            }
-            Text(keySourceCaption).font(.caption2).foregroundStyle(.secondary)
-            HStack(spacing: 10) {
-                if item.busy { ProgressView().controlSize(.small) }
-                if item.running {
-                    Text("127.0.0.1:\(item.listenPort)")
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled)
-                }
-                Text(item.statusText).font(.footnote).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-            }
-            if let issue = list.problem(for: item) {
-                Text(issue).font(.footnote).foregroundStyle(.orange)
-            }
-            if !item.entries.isEmpty {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(item.entries.suffix(5).reversed(), id: \.id) { entry in
-                        HStack(spacing: 8) {
-                            Text(entry.time).font(.system(.caption2, design: .monospaced))
-                            Text(entry.target).font(.system(.caption2, design: .monospaced))
-                                .lineLimit(1).truncationMode(.middle)
-                            Spacer(minLength: 0)
-                            Text(entry.outcome.rawValue).font(.caption2)
-                                .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
-                        }
-                    }
+            Text("密钥丢失？用「轮换密钥并启动」即可，无需旧密钥；设备端 npc 用新密钥重编。")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(.top, 4)
+    }
+
+    @ViewBuilder
+    private var requestLog: some View {
+        Divider()
+        VStack(alignment: .leading, spacing: 3) {
+            Text("最近请求").font(.caption).foregroundStyle(.secondary)
+            ForEach(item.entries.suffix(8).reversed(), id: \.id) { entry in
+                HStack(spacing: 8) {
+                    Text(entry.time).font(.system(.caption2, design: .monospaced))
+                        .frame(width: 64, alignment: .leading)
+                    Text(entry.target).font(.system(.caption2, design: .monospaced))
+                        .lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 0)
+                    Text(entry.outcome.rawValue).font(.caption2)
+                        .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
+                        .frame(width: 52, alignment: .trailing)
                 }
             }
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
-        .onAppear { fillIfNeeded() }
-        .onChange(of: model.selection) { _ in fillIfNeeded() }
-        .onChange(of: model.keyStoreRevision) { _ in fillIfNeeded() }
+    }
+
+    private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).font(.callout).foregroundStyle(.secondary)
+                .frame(width: 64, alignment: .trailing)
+            content()
+            Spacer(minLength: 0)
+        }
     }
 }

@@ -53,7 +53,9 @@ final class ProxyList: ObservableObject {
 
     func problem(for item: ProxyController) -> String? {
         guard items.contains(where: { $0 === item }) else { return "此代理已移除" }
-        guard let port = item.requestedPort else { return "端口须为 1 至 65535 的整数" }
+        // R12M：端口留空视为默认 1080（主窗口设备代理卡不再预填端口）。
+        guard item.portText.isEmpty || item.requestedPort != nil else { return "端口须为 1 至 65535 的整数" }
+        let port = item.requestedPort ?? 1080
         for other in items where other !== item && other.busy {
             if other.requestedPort == port {
                 return "端口 \(port) 已由 \(other.displayName) 使用"
@@ -70,7 +72,8 @@ final class ProxyList: ObservableObject {
     }
 
     func start(_ item: ProxyController) {
-        guard !item.busy, problem(for: item) == nil, let port = item.requestedPort else { return }
+        let port = item.requestedPort ?? (item.portText.isEmpty ? 1080 : nil)
+        guard !item.busy, problem(for: item) == nil, let port else { return }
         item.start(port: port)
     }
 
