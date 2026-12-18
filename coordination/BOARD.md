@@ -1,2 +1,5 @@
-# R12F · 自定义管理路径与中继路径（防爆破）
-[R12E](R12E/RESULT.md) 已收口。[R12F 本地收口](R12F/RESULT.md)：服务端 ADMIN_PATH/RELAY_PATH、客户端完整 URL 编译注入、隧道 E2E 全过。当前无活动批次；真实部署由所有者执行。
+# R13 本地集成完成
+
+[基础修复](R13A/RESULT.md) · [多 NPC 端口](R13B/RESULT.md) · [双 Mac 并发](R13C/RESULT.md)
+
+当前无活动批次。三位 Herdr Pi 均已提交报告。Codex 已完成集成和本地验收。真实 Cloudflare 部署和跨机测试尚未执行。
