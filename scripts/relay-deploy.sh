@@ -91,8 +91,10 @@ cat <<INSTRUCTIONS
        -d '{"fingerprint":"$FINGERPRINT"}' "$URL/register/$DEVICE"
   2) 在设备上运行 npc（无需指定后端目标，访问范围随设备网络而定）：
      ./npc-relay-demo -ws "wss://${HOST}${RELAY_PATH:-/relay}" -key "$KEY"
-  3) macOS 应用编译并启动代理（自定义前缀时改用 URL 注入）：
-     RELAY_HOST="$HOST" sh macos/build.sh
-     RELAY_ADMIN_URL="${URL}${ADMIN_PATH:-/admin}/" RELAY_WS_URL="wss://${HOST}${RELAY_PATH:-/relay}/" sh macos/build.sh
+  3) 运行 sh macos/build.sh 构建 macOS 应用，打开「设置」填写以下信息。
+     服务地址 $URL
+     管理路径 ${ADMIN_PATH:-/admin}
+     中继路径 ${RELAY_PATH:-/relay}
+     旧版演示未配置管理员密钥时，请关闭启动自动连接并保存。
      打开“本机资料 → 网络代理…”，粘贴密钥、注册指纹、启动代理。
 INSTRUCTIONS

@@ -4,7 +4,7 @@ import Darwin
 /// R13B：ProxyList 多 NPC 独立本机端口模型测试（ProxyList/ProxyController
 /// 模型由 Codex 实现，本文件只按契约调用）。编译需要本文件、
 /// macos/ProxyList.swift、macos/ProxyLoopback.swift 及模型其余依赖
-///（RelayConfig 等由协调者提供，此处不重复声明）。密钥全部为合成值，
+///（AppSettings 由 ProxyTestConfig.swift 提供，此处不重复声明）。密钥全部为合成值，
 /// 实际启动仅在 .demo 模式、仅本机回环；不联网、不落盘。
 @main
 @MainActor

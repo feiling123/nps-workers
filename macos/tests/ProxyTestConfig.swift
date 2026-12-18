@@ -1,9 +1,13 @@
 import Foundation
 
-/// 仅供针对临时 Miniflare 和本机回环的代理测试使用。
-enum RelayConfig {
-    static let wsHost = "127.0.0.1"
-    static let wsPort = UInt16(CommandLine.arguments[1])!
-    static let wsTLS = false
-    static let wsPath = "/tunnel"
+/// 独立测试件仅使用合成回环配置，不接触用户偏好和钥匙串。
+struct AppSettings {
+    static let shared = AppSettings()
+    var location: Endpoint? { Endpoint() }
+    struct Endpoint {
+        let host = "127.0.0.1"
+        let port = UInt16(CommandLine.arguments[1])!
+        let tls = false
+        let relayPath = "/tunnel"
+    }
 }

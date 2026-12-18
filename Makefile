@@ -28,7 +28,7 @@ macos-preview: preview
 
 # R12K：离线功能（笔记、状态报告、采集、监测、离线清单）全删；verify 不再执行其
 # 检查链。保留 release-check、account-test、文档断言与 App 构建（代理/管理/钥匙串）。
-verify: check worker-check deploy-tests
+verify: check worker-check deploy-tests settings-check
 	node --test scripts/account-test.mjs
 	grep -Fq '云端中继尚未验收' docs/release-readiness.md
 	grep -Fq '云端中继尚未验收' README.md
@@ -94,6 +94,13 @@ proxy-check: multi-proxy-build relay-guard-check
 	node cloud/relay/proxy-check.mjs
 	node cloud/relay/multi-proxy-check.mjs
 	node cloud/relay/multi-mac-check.mjs
+
+.PHONY: settings-check
+settings-check:
+	python3 -B scripts/test-macos-config.py
+	mkdir -p build/swift-cache
+	xcrun swiftc -parse-as-library -module-cache-path "$(CURDIR)/build/swift-cache" macos/AppSettings.swift macos/KeychainStore.swift macos/tests/AppSettingsTests.swift -o build/settings-tests
+	build/settings-tests
 
 .PHONY: local-admin admin-check
 local-admin: macos-preview

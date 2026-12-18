@@ -1,6 +1,15 @@
-"""Check the real configuration generator in isolation, up to the first bundle check."""
+"""Offline check that the packaging script ignores legacy relay configuration.
+
+The build no longer compiles any user configuration: given the legacy
+RELAY_HOST/RELAY_PORT/RELAY_TLS/RELAY_ADMIN_URL/RELAY_WS_URL values in the
+environment it must not generate or reference build/relay-config/RelayConfig.swift,
+must not echo the synthetic addresses or paths, and the recorded compile list
+must contain the runtime settings sources instead. A fake xcrun captures the
+compile arguments; the fake packaging steps must all succeed.
+"""
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -9,58 +18,49 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     (root / "macos").mkdir()
     (root / "build").mkdir()
-    (root / "build/dashboard.html").write_text('<html lang="zh-CN">')
     script = root / "macos/build.sh"
     shutil.copyfile("macos/build.sh", script)
-    # Stop before compiling. The actual AppKit build runs separately in make verify.
-    stub = root / "plutil"
-    stub.write_text("#!/bin/sh\nexit 73\n")
-    stub.chmod(0o700)
-    config = root / "build/relay-config/RelayConfig.swift"
-
-    def run(**args):
-        env = {k: v for k, v in os.environ.items() if k == "LANG" or k.startswith("LC_")}
-        env.update(PATH=str(root) + os.pathsep + os.environ["PATH"], **args)
-        return subprocess.run(["sh", script], env=env, capture_output=True, text=True, timeout=10)
-
-    for invalid in [
-        {"RELAY_HOST": 'invalid"MARKER'}, {"RELAY_HOST": "a\nMARKER"},
-        {"RELAY_HOST": "256.1.2.3"}, {"RELAY_HOST": "bad..host"},
-        {"RELAY_PORT": "0"}, {"RELAY_PORT": "65536"}, {"RELAY_PORT": "4MARKER"},
-        {"RELAY_TLS": "MARKER"}, {"RELAY_HOST": "example.invalid", "RELAY_TLS": "false"},
-        {"RELAY_ADMIN_URL": "http://example.invalid/admin"},
-        {"RELAY_WS_URL": "ws://example.invalid/relay"},
-        {"RELAY_WS_URL": "https://example.invalid/relay"},
-        {"RELAY_ADMIN_URL": "https://example.invalid/a//b"},
-        {"RELAY_WS_URL": "wss://example.invalid/a?b"},
+    # Enough sources for the script to reach its compile step in isolation.
+    shutil.copyfile("macos/Info.plist", root / "macos/Info.plist")
+    shutil.copyfile("macos/AppIcon.icns", root / "macos/AppIcon.icns")
+    for source in Path("macos").glob("*.swift"):
+        shutil.copyfile(source, root / "macos" / source.name)
+    # Fake toolchain: plutil, codesign and file succeed silently; xcrun records
+    # every argument line so the source list can be inspected offline.
+    log = root / "xcrun.log"
+    for name, body in [
+        ("plutil", "#!/bin/sh\nexit 0\n"),
+        ("codesign", "#!/bin/sh\nexit 0\n"),
+        ("file", "#!/bin/sh\nexit 0\n"),
+        ("xcrun", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + str(log) + "\"\nexit 0\n"),
     ]:
-        test = run(**invalid)
-        assert test.returncode == 1 and "RELAY_" in test.stderr and "MARKER" not in test.stderr
-        assert not config.exists()
-
-    def check(args, admin, ws):
-        assert run(**args).returncode == 73, args
-        contents = config.read_text()
-        for prefix, (host, port, tls, path) in (("admin", admin), ("ws", ws)):
-            assert f'static let {prefix}Host = "{host}"' in contents
-            assert f'static let {prefix}Port: UInt16 = {port}\n' in contents
-            assert f'static let {prefix}TLS = {tls}' in contents
-            assert f'static let {prefix}Path = "{path}"' in contents
-        assert contents.rstrip().endswith('}')
-
-    for args, host, port, tls in [
-        ({}, "127.0.0.1", 443, "false"),
-        ({"RELAY_HOST": "example.invalid", "RELAY_PORT": "65535"}, "example.invalid", 65535, "true"),
-        ({"RELAY_HOST": "localhost", "RELAY_PORT": "1"}, "localhost", 1, "false"),
-        ({"RELAY_HOST": "::1", "RELAY_TLS": "true"}, "::1", 443, "true"),
-    ]:
-        check(args, (host, port, tls, "/admin"), (host, port, tls, "/relay"))
-
-    admin = ("admin.invalid", 8443, "true", "/owner/api")
-    ws = ("::1", 80, "false", "/tunnel")
-    a = {"RELAY_ADMIN_URL": "https://admin.invalid:8443/owner/api/"}
-    w = {"RELAY_WS_URL": "ws://[::1]/tunnel/"}
-    check(a, admin, ("127.0.0.1", 443, "false", "/relay"))
-    check(w, ("127.0.0.1", 443, "false", "/admin"), ws)
-    check({**a, **w}, admin, ws)
-print("PASS: macOS configuration defaults, independent overrides and invalid inputs")
+        stub = root / name
+        stub.write_text(body)
+        stub.chmod(0o700)
+    legacy = {
+        "RELAY_HOST": "synth-host.invalid",
+        "RELAY_PORT": "41234",
+        "RELAY_TLS": "true",
+        "RELAY_ADMIN_URL": "https://synth-admin.invalid/synth-owner/",
+        "RELAY_WS_URL": "wss://synth-ws.invalid/synth-tunnel/",
+    }
+    env = {k: v for k, v in os.environ.items() if k == "LANG" or k.startswith("LC_")}
+    env.update(PATH=str(root) + os.pathsep + os.environ["PATH"], **legacy)
+    run = subprocess.run(["sh", script], env=env, capture_output=True, text=True, timeout=10)
+    assert run.returncode == 0, run.stderr
+    contents = root / "build/NPS Management.app/Contents"
+    info = plistlib.loads((contents / "Info.plist").read_bytes())
+    icon = (contents / "Resources" / info["CFBundleIconFile"]).read_bytes()
+    assert icon.startswith(b"icns") and icon == Path("macos/AppIcon.icns").read_bytes()
+    arguments = log.read_text() if log.exists() else ""
+    output = run.stdout + run.stderr + arguments
+    # No legacy environment value, address or path leaks anywhere, and the
+    # generated configuration file is neither written nor referenced.
+    for marker in [value for value in legacy.values() if value != "true"] + ["RelayConfig.swift"]:
+        assert marker not in output, f"legacy relay configuration leaked: {marker}"
+    assert not (root / "build/relay-config/RelayConfig.swift").exists(), \
+        "packaging must not generate build/relay-config/RelayConfig.swift"
+    # The compile list carries the runtime settings sources instead.
+    assert "macos/AppSettings.swift" in arguments, "compile list must include macos/AppSettings.swift"
+    assert "macos/SettingsWindow.swift" in arguments, "compile list must include macos/SettingsWindow.swift"
+print("PASS: packaging ignores legacy RELAY_* injection and compiles no user config")

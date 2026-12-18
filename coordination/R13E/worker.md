@@ -1,0 +1,1 @@
+只改 scripts/test-macos-config.py。旧测试验证编译注入，本轮已改为不编译任何用户配置；改写为仅离线检查打包脚本不会读取环境中的旧 RELAY_HOST/RELAY_PORT/RELAY_TLS/RELAY_ADMIN_URL/RELAY_WS_URL，不会生成或引用 build/relay-config/RelayConfig.swift，不泄露合成地址与路径。用临时隔离构建目录、假的 xcrun 命令替身拦截编译参数，不真正编译，不依赖打包成功，不用真实密钥、不访问构建输出或网络。脚本将保留旧开头的 cd 和构建路径，swiftc 源列表含 macos/AppSettings.swift 和 macos/SettingsWindow.swift。无需改其他文件。

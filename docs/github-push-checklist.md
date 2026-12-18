@@ -9,12 +9,8 @@
 1. ~~**Deploy Button 链接（共两处，已同步为 feiling123/nps-workers）**~~
    - README.md 按钮链接与 docs/cloud-deploy.md 方式 A 部署页 URL
      已于推送前替换为实际仓库地址。
-2. **macos/build.sh 中继地址**：默认 `127.0.0.1`（本机联调用）。面向真实
-   中继需重编：`RELAY_HOST=<真实中继域名> sh macos/build.sh`（非回环默认
-   TLS）；自定义路径时改用完整 URL 注入
-   `RELAY_ADMIN_URL=https://<域名>/<admin_path>/` 与
-   `RELAY_WS_URL=wss://<域名>/<relay_path>/`（均可选，向后兼容
-   RELAY_HOST）。
+2. **macOS 通用构建**。运行 `sh macos/build.sh`，在应用的「设置」中填写
+   Worker 地址与路径。切换服务无需重新编译。
 3. **ADMIN_KEY 生成与保存**：`openssl rand -hex 32` 生成独立随机值
    （32–128 个可见 ASCII、不含空格），经 `wrangler secret put ADMIN_KEY`
    或 Dashboard 加密变量注入；禁止写入仓库、文档、构建参数或安装包，
@@ -31,8 +27,8 @@
 
 ## 示例性质，可不改（核对即可）
 
-5. README.md 旧版演示流程与验收命令中的 `<中继域名>`（共 4 处：注册
-   URL、`npc -ws "wss://<中继域名>"`、`RELAY_HOST=<中继域名>`、
+5. README.md 旧版演示流程与验收命令中的 `<中继域名>`（注册
+   URL、`npc -ws "wss://<中继域名>"`、
    `sh scripts/cloud-e2e.sh <中继域名>`）：均为操作说明占位，按实际域名
    代入即可，无需改动文件。
 6. docs/cloud-deploy.md 中的 `https://<域名>/` 与示例域名

@@ -6,7 +6,7 @@ import Security
 protocol DeviceKeyStoring: AnyObject {
     @discardableResult func save(key: String, record: String) -> Bool
     func load(record: String) -> String?
-    func delete(record: String)
+    @discardableResult func delete(record: String) -> Bool
 }
 
 /// 钥匙串实现：服务 "nps-workers.device-key"，账户 = record_id；rotate 覆盖旧条目。
@@ -53,14 +53,15 @@ final class KeychainDeviceKeyStore: DeviceKeyStoring {
         return String(decoding: data, as: UTF8.self)
     }
 
-    func delete(record: String) {
+    @discardableResult func delete(record: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: record,
             kSecAttrSynchronizable as String: false
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
 
@@ -80,8 +81,9 @@ final class MemoryDeviceKeyStore: DeviceKeyStoring {
         return map[record]
     }
 
-    func delete(record: String) {
+    @discardableResult func delete(record: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         map[record] = nil
+        return true
     }
 }

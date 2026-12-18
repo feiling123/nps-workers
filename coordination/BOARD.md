@@ -1,3 +1,3 @@
-# R12J + R12K · 已收口
+# R13E macOS 界面与设置已完成本地验证
 
-[R12J](R12J/RESULT.md)（代理四项：钥匙串免密/端口重启修复/可选认证/请求日志）与 [R12K](R12K/RESULT.md)（本机离线功能全删）均已本地收口。当前无活动批次。App 定位：设备管理 + 本机代理 + 钥匙串。
+当前无活动批次。[本轮结果](R13E/RESULT.md) · [前次记录](R13D/RESULT.md) · [R12J](R12J/RESULT.md) · [R12K](R12K/RESULT.md)

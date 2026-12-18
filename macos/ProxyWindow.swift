@@ -21,7 +21,7 @@ struct ProxyRequestEntry: Identifiable, Equatable {
 
 /// 代理管理窗口的控制器：管理本机代理入口生命周期并发布状态。
 /// 本地演示走内存回显后端；Cloudflare 模式经 RelayClient（WSS）连接
-/// build.sh 配置的中继地址，设备密钥由用户输入，指纹注册经
+/// 设置中保存的中继地址，设备密钥由用户输入，指纹注册经
 /// POST /register 完成。异步启动以代次（generation）防护：start/stop
 /// 各递增一次，启动中可 stop/关窗取消；迟到的回调被拒绝并清理对应
 /// 资源；中继意外断开经 setCloseHandler 通知，回主线程校验代次后复位。
@@ -64,13 +64,6 @@ final class ProxyController: ObservableObject, Identifiable {
         return Self.deviceID(for: key)
     }
 
-    /// 中继地址描述（UI 展示用，含注入的中继路径）。
-    var relayEndpoint: String {
-        let host = RelayConfig.wsHost == "::1" ? "[::1]" : RelayConfig.wsHost
-        let scheme = RelayConfig.wsTLS ? "wss" : "ws"
-        return "\(scheme)://\(host):\(RelayConfig.wsPort)\(RelayConfig.wsPath)"
-    }
-
     var canStart: Bool {
         mode == .demo || (deviceID != nil && !keyHex.isEmpty)
     }
@@ -102,17 +95,22 @@ final class ProxyController: ObservableObject, Identifiable {
             append("设备密钥应为 64 位十六进制（32 字节）。")
             return
         }
+        guard let endpoint = AppSettings.shared.location else {
+            statusText = "请先在设置中填写服务地址。"
+            append(statusText)
+            return
+        }
         generation += 1
         let expected = generation
         starting = true
         statusText = "正在连接中继…"
-        append("正在连接 \(relayEndpoint) …")
+        append("正在连接中继…")
         DispatchQueue.global().async { [weak self] in
             guard let self else { return }
             do {
-                let relay = try RelayClient(host: RelayConfig.wsHost, port: RelayConfig.wsPort,
-                                            tls: RelayConfig.wsTLS, deviceID: deviceID, key: key,
-                                            path: RelayConfig.wsPath)
+                let relay = try RelayClient(host: endpoint.host, port: endpoint.port,
+                                            tls: endpoint.tls, deviceID: deviceID, key: key,
+                                            path: endpoint.relayPath)
                 DispatchQueue.main.async {
                     self.startDidFinish(relay: relay, port: port, deviceID: deviceID, generation: expected)
                 }
@@ -158,7 +156,7 @@ final class ProxyController: ObservableObject, Identifiable {
         starting = false
         running = true
         listenPort = proxy.port
-        statusText = "运行中 · \(RelayConfig.wsHost)\(RelayConfig.wsPath)"
+        statusText = "运行中"
         append("中继握手通过：设备 \(deviceID)")
         append("已监听 127.0.0.1:\(proxy.port)（SOCKS5 · HTTP CONNECT）")
     }
@@ -230,9 +228,13 @@ final class ProxyController: ObservableObject, Identifiable {
             return
         }
         let fingerprint = Data(SHA256.hash(data: key)).map { String(format: "%02x", $0) }.joined()
-        let scheme = RelayConfig.wsTLS ? "https" : "http"
-        let host = RelayConfig.wsHost == "::1" ? "[::1]" : RelayConfig.wsHost
-        guard let url = URL(string: "\(scheme)://\(host):\(RelayConfig.wsPort)/register/\(deviceID)") else {
+        guard let endpoint = AppSettings.shared.location else {
+            append("请先在设置中填写服务地址。")
+            return
+        }
+        let scheme = endpoint.tls ? "https" : "http"
+        let host = endpoint.host == "::1" ? "[::1]" : endpoint.host
+        guard let url = URL(string: "\(scheme)://\(host):\(endpoint.port)/register/\(deviceID)") else {
             append("注册失败：中继地址非法。")
             return
         }
@@ -240,17 +242,16 @@ final class ProxyController: ObservableObject, Identifiable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "content-type")
         request.httpBody = Data("{\"fingerprint\":\"\(fingerprint)\"}".utf8)
-        append("注册设备 \(deviceID) 到 \(RelayConfig.wsHost) …")
+        append("正在提交注册请求…")
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
-                if let error {
-                    self?.append("注册失败：\(error.localizedDescription)")
+                if error != nil {
+                    self?.append("注册失败，请检查服务设置。")
                 } else if status == 204 {
                     self?.append("注册成功：指纹已登记（204）。")
                 } else {
-                    let body = String(decoding: data ?? Data(), as: UTF8.self)
-                    self?.append("注册失败：HTTP \(status) \(body.prefix(80))")
+                    self?.append("注册失败，HTTP \(status)")
                 }
             }
         }.resume()
@@ -339,7 +340,6 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.isRestorable = false
-        window.appearance = NSAppearance(named: .darkAqua)
         window.contentMinSize = NSSize(width: 800, height: 550)
         window.center()
         let hosting = NSHostingView(rootView: ProxyView(list: list))
@@ -423,7 +423,7 @@ private struct ProxyView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 18)
             .frame(width: 256)
-            .background(Color.white.opacity(0.035))
+            .background(ProxySidebarMaterial())
             Divider()
             if let item = list.selected {
                 ProxyDetail(list: list, item: item).id(item.id)
@@ -435,7 +435,7 @@ private struct ProxyView: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(Color(red: 0.095, green: 0.10, blue: 0.115))
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
@@ -448,7 +448,7 @@ private struct ProxyRow: View {
             Button { list.selectedID = item.id } label: {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Circle().fill(item.running ? Color.mint : item.starting ? .orange : .gray)
+                        Circle().fill(item.running ? Color.accentColor : item.starting ? .orange : .gray)
                             .frame(width: 7, height: 7)
                         Text(item.displayName).fontWeight(.medium).lineLimit(1)
                         Spacer(minLength: 0)
@@ -469,7 +469,7 @@ private struct ProxyRow: View {
                 }
             } label: {
                 Image(systemName: item.busy ? "stop.circle.fill" : "play.circle")
-                    .font(.title2).foregroundStyle(item.busy ? Color.orange : .secondary)
+                    .font(.title2).foregroundStyle(item.busy ? Color.red : Color.accentColor)
             }
             .buttonStyle(.plain)
             .help(item.busy ? "停止 \(item.displayName)" : "选择并启动 \(item.displayName)")
@@ -516,12 +516,12 @@ private struct ProxyDetail: View {
             .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
             HStack(spacing: 16) {
                 VStack(alignment: .leading) {
-                    Text("用户名（可选）").font(.caption).foregroundStyle(.secondary)
-                    TextField("留空即无鉴权", text: $item.username)
+                    Text("用户名").font(.caption).foregroundStyle(.secondary)
+                    TextField("可选", text: $item.username).accessibilityLabel("用户名")
                 }
                 VStack(alignment: .leading) {
-                    Text("密码（可选）").font(.caption).foregroundStyle(.secondary)
-                    SecureField("留空即无鉴权", text: $item.password)
+                    Text("密码").font(.caption).foregroundStyle(.secondary)
+                    SecureField("可选", text: $item.password).accessibilityLabel("密码")
                 }
             }
             .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
@@ -531,12 +531,12 @@ private struct ProxyDetail: View {
                     if item.busy { item.stop() } else { list.start(item) }
                 }
                 .controlSize(.large).buttonStyle(.borderedProminent)
-                .tint(item.busy ? .orange : .accentColor)
+                .tint(item.busy ? .red : .accentColor)
                 .disabled(!item.busy && list.problem(for: item) != nil)
                 if item.running {
                     let address = "127.0.0.1:\(item.listenPort)"
                     Text(address).font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled).foregroundStyle(.mint)
+                        .textSelection(.enabled).foregroundStyle(Color.accentColor)
                     Button {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(address, forType: .string)
@@ -595,8 +595,6 @@ private struct ProxyDetail: View {
     private var configuration: some View {
         VStack(alignment: .leading, spacing: 10) {
             if item.mode == .cloudflare {
-                Text(item.relayEndpoint).font(.system(.caption, design: .monospaced))
-                    .lineLimit(1).truncationMode(.middle).help(item.relayEndpoint)
                 HStack {
                     SecureField("粘贴此 NPC 的 64 位设备密钥", text: $item.keyHex)
                         .textFieldStyle(.roundedBorder).controlSize(.large).disabled(item.busy)
@@ -614,6 +612,23 @@ private struct ProxyDetail: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, minHeight: 116, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.055)))
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
+    }
+}
+
+/// R13E：侧栏系统材质（NSVisualEffectView 桥接，深浅色自动跟随，与管理窗口一致）。
+private struct ProxySidebarMaterial: NSViewRepresentable {
+    let material: NSVisualEffectView.Material = .sidebar
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.material = material
     }
 }

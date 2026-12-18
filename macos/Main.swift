@@ -21,6 +21,12 @@ final class Preview: NSObject, NSApplicationDelegate {
         let item = NSMenuItem()
         menu.addItem(item)
         item.submenu = appMenu
+        let demo = CommandLine.arguments.contains("--local-admin")
+        if !testing && !demo {
+            AppSettings.shared.theme.apply()
+            appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
+            appMenu.addItem(.separator())
+        }
         appMenu.addItem(withTitle: "退出 NPS Management", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let files = NSMenu(title: "本机资料")
         let fileItem = NSMenuItem(title: "本机资料", action: nil, keyEquivalent: "")
@@ -68,8 +74,14 @@ final class Preview: NSObject, NSApplicationDelegate {
             Task { await self.runSmokeSequence() }
         } else {
             adminWindow.show()
+            adminWindow.restoreLogin()
             NSApp.activate(ignoringOtherApps: true)
         }
+    }
+
+    @objc private func showSettings() {
+        adminWindow.show()
+        adminWindow.showingSettings = true
     }
 
     @objc private func showAdmin() { adminWindow.show() }

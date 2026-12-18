@@ -29,7 +29,10 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var draftUser = ""
     @Published var draftPass = ""
     /// R12J：设备密钥存取（演示/自检路径为内存版，不触真实钥匙串）。
-    let keyStore: DeviceKeyStoring
+    private let injectedStore: DeviceKeyStoring?
+    var keyStore: DeviceKeyStoring {
+        injectedStore ?? KeychainDeviceKeyStore(service: preferences.deviceKeyService)
+    }
     @Published private(set) var rows: [AdminSnapshot.Device] = []
     @Published private(set) var status = "未连接"
     @Published private(set) var connected = false
@@ -44,11 +47,48 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     private var job: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var window: NSWindow?
-    private let client: AdminClient
+    private var client: AdminClient?
     let demo: Bool
-    /// 状态栏展示：管理 host+path（本地演示显示桩端点）。
-    var address: String {
-        demo ? client.endpoint.absoluteString : "\(RelayConfig.adminHost)\(RelayConfig.adminPath)"
+    let preferences: AppSettings
+    @Published var showingSettings = false
+    @Published private(set) var connecting = false
+    var configured: Bool { client != nil }
+
+    private static func makeClient(_ location: WorkerLocation) -> AdminClient {
+        AdminClient(scheme: location.tls ? "https" : "http", host: location.host,
+                    port: location.port, path: location.adminPath)
+    }
+
+    func restoreLogin() {
+        guard !demo, configured, preferences.automatic, !connected, !connecting else { return }
+        guard let saved = preferences.savedToken() else {
+            status = "无法读取已保存的密钥，请在设置中重新填写。"
+            return
+        }
+        token = saved
+        connect()
+    }
+
+    func savePreferences(location next: WorkerLocation?, theme: AppTheme,
+                         automatic: Bool, token: String) throws {
+        let changed = next != preferences.location
+        let needsLogin = changed || !token.isEmpty
+        if needsLogin && (busy || dialogOpen || issued != nil) {
+            throw PreferenceError("请先完成当前设备操作，再更改连接设置。")
+        }
+        if changed && ProxyList.shared.items.contains(where: { $0.busy }) {
+            throw PreferenceError("请先停止正在使用的代理，再切换服务地址或路径。")
+        }
+        try preferences.save(location: next, theme: theme, automatic: automatic, token: token)
+        theme.apply()
+        if needsLogin {
+            disconnect()
+            if changed {
+                ProxyList.shared.close()
+                client = next.map(Self.makeClient)
+            }
+            restoreLogin()
+        }
     }
 
     /// R12I：当前选中设备（按 record_id）。
@@ -86,6 +126,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     /// R12M：轮换密钥并自动启动本机代理（旧设备钥匙串无密时的一键路径）。
     /// 轮换会断开当前 npc 连接并作废旧密钥，需用新密钥重编 npc。
     func rotateAndStartProxy(_ device: AdminSnapshot.Device, port: UInt16) {
+        guard let client else { return }
         guard connected && !busy && !dialogOpen && !showingHistory else { return }
         dialogOpen = true
         defer { dialogOpen = false }
@@ -122,18 +163,19 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     init(localPort: UInt16? = nil, adminPath: String = "/admin",
-         keyStore: DeviceKeyStoring? = nil) {
+         keyStore: DeviceKeyStoring? = nil, preferences: AppSettings? = nil) {
+        let settings = preferences ?? AppSettings.shared
+        self.preferences = settings
         demo = localPort != nil
         if let localPort {
             var normalized = adminPath
             while normalized.count > 1 && normalized.hasSuffix("/") { normalized.removeLast() }
             client = AdminClient(scheme: "http", host: "127.0.0.1", port: localPort, path: normalized)
         } else {
-            client = AdminClient(scheme: RelayConfig.adminTLS ? "https" : "http", host: RelayConfig.adminHost,
-                                 port: RelayConfig.adminPort, path: RelayConfig.adminPath)
+            client = settings.location.map(Self.makeClient)
         }
         // R12J：--local-admin（演示/自检）用内存存取，避免污染真实钥匙串。
-        self.keyStore = keyStore ?? (localPort != nil ? MemoryDeviceKeyStore() : KeychainDeviceKeyStore())
+        injectedStore = keyStore ?? (localPort != nil ? MemoryDeviceKeyStore() : nil)
         super.init()
     }
 
@@ -157,7 +199,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) { disconnect() }
 
     func startDemo(key: String, testing: Bool) {
-        guard demo else { return }
+        guard demo, let client else { return }
         token = key
         show(testing: testing)
         connect()
@@ -171,7 +213,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                 let peer = client.duplicated()
                 do { try await peer.update(key, device: original, name: "另一端保存") }
                 catch { exit(2) }
-                perform { [self] in
+                perform {
                     try await client.update(key, device: original, name: "过期编辑")
                     return nil
                 }
@@ -205,7 +247,15 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
 
     func disconnect() {
         timer?.cancel()
+        timer = nil
         job?.cancel()
+        job = nil
+        connecting = false
+        fetching = false
+        draftPort = ""
+        draftUser = ""
+        draftPass = ""
+        pendingAutoStart.removeAll()
         token = ""
         query = ""
         selection = nil
@@ -233,10 +283,33 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func connect() {
-        guard !busy && !connected else { return }
-        connected = true
-        status = "正在读取设备…"
-        refresh()
+        guard let client, !busy, !connected, !connecting else { return }
+        connecting = true
+        status = "正在验证管理连接…"
+        job = Task {
+            do {
+                let snapshot = try await client.list(token)
+                try Task.checkCancellation()
+                rows = snapshot.devices
+                connected = true
+                connecting = false
+                status = "在线 \(rows.filter(\.online).count) / \(rows.count) 台 · 每 5 秒刷新"
+                scheduleRefresh()
+            } catch {
+                guard !Task.isCancelled else { return }
+                connecting = false
+                token = ""
+                switch error {
+                case AdminClient.Failure.unauthorized: status = "无权限，请检查管理员密钥"
+                case AdminClient.Failure.missing: status = "管理接口不存在，请在设置中核对路径。"
+                default: status = "连接失败，请检查网络与服务设置。"
+                }
+            }
+        }
+    }
+
+    private func scheduleRefresh() {
+        timer?.cancel()
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
@@ -255,7 +328,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     /// 仍可立即发起（并发 HTTP 互不影响，冲突由 If-Match 保护）。
     private func perform(writing: Bool = true, quiet: Bool = false,
                          _ change: @escaping @MainActor () async throws -> AdminClient.Issued?) {
-        guard connected && !busy && issued == nil, quiet ? !fetching : true else { return }
+        guard let client, connected && !busy && issued == nil, quiet ? !fetching : true else { return }
+        if !quiet { job?.cancel() }
         fetching = true
         if !quiet { busy = true }
         if writing { notice = "" }
@@ -325,6 +399,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func edit(_ device: AdminSnapshot.Device? = nil) {
+        guard let client else { return }
         guard connected && !busy && !dialogOpen && !showingHistory else { return }
         dialogOpen = true
         defer { dialogOpen = false }
@@ -351,6 +426,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
 
     /// R12H：详情卡片内联改名：校验名称后复用 perform（冲突/If-Match 提示不变）。
     func rename(_ device: AdminSnapshot.Device, to raw: String) {
+        guard let client else { return }
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard connected && !busy && !dialogOpen && !showingHistory else { return }
         guard (1...64).contains(name.unicodeScalars.count) else { status = "请填写 1 至 64 个字符的名称"; return }
@@ -361,6 +437,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func confirm(_ device: AdminSnapshot.Device, remove: Bool) {
+        guard let client else { return }
         guard connected && !busy && !dialogOpen && !showingHistory else { return }
         dialogOpen = true
         defer { dialogOpen = false }
@@ -380,8 +457,10 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
 
     /// R12J：删除设备：成功后同步清除钥匙串中的设备密钥条目。
     func removeDevice(_ device: AdminSnapshot.Device) {
+        guard let client else { return }
         perform { [self] in
             try await client.remove(token, device: device)
+            try Task.checkCancellation()
             keyStore.delete(record: device.record_id)
             return nil
         }
@@ -417,7 +496,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             window.connect()
             await window.job?.value
             guard window.connected else { print("FAIL: stub list should connect"); exit(2) }
-            window.perform { try await window.client.issue(window.token, name: "超限设备") }
+            guard let client = window.client else { exit(2) }
+            window.perform { try await client.issue(window.token, name: "超限设备") }
             await window.job?.value
             guard window.status.contains("上限") else { print("FAIL: 409 limit should mention cap"); exit(2) }
             window.disconnect()
@@ -439,7 +519,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                 name: "已撤销", created_ms: 100, revision: 1, revoked: true,
                 online: false, last_seen_ms: 100,
                 sides: AdminSnapshot.Sides(npc: false, mac: false))
-            window.perform { try await window.client.update(window.token, device: revoked, name: "改名"); return nil }
+            guard let client = window.client else { exit(2) }
+            window.perform { try await client.update(window.token, device: revoked, name: "改名"); return nil }
             await window.job?.value
             guard window.status.contains("撤销") || window.status.contains("状态") else {
                 print("FAIL: 409 revoked should mention revoked or state")
@@ -465,7 +546,8 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             window.token = token
             window.connect()
             await window.job?.value
-            window.perform { try await window.client.issue(window.token, name: "钥匙串设备") }
+            guard let client = window.client else { exit(2) }
+            window.perform { try await client.issue(window.token, name: "钥匙串设备") }
             await window.job?.value
             guard window.keyStore.load(record: record) == key else {
                 print("FAIL: issued key should be stored")
@@ -496,15 +578,15 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     static func smokeKeyStoreCheck() {
         let store = MemoryDeviceKeyStore()
         let key = String(repeating: "0f", count: 32)
-        store.save(key: key, record: "record-a")
-        store.save(key: "ff", record: "record-b")
+        _ = store.save(key: key, record: "record-a")
+        _ = store.save(key: "ff", record: "record-b")
         guard store.load(record: "record-a") == key,
               store.load(record: "record-b") == "ff",
               store.load(record: "missing") == nil else {
             print("FAIL: key store save and load")
             exit(1)
         }
-        store.save(key: "aa", record: "record-a")
+        _ = store.save(key: "aa", record: "record-a")
         guard store.load(record: "record-a") == "aa" else {
             print("FAIL: key store overwrite")
             exit(1)
@@ -572,6 +654,36 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
             }
             window.disconnect()
             stub.stop()
+            let suite = "nps.smoke." + UUID().uuidString
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let vault = MemoryDeviceKeyStore()
+            let owner = try AdminHttpStub { method, path in
+                method == "GET" && path == "/owner/devices" ? (200, listOne) : (401, "")
+            }
+            defer { owner.stop() }
+            let address = "http://127.0.0.1:\(owner.port)"
+            let location = try WorkerLocation(address: address, admin: "/owner", relay: "/tunnel")
+            let settings = AppSettings(defaults: defaults, vault: vault)
+            try settings.save(location: location, theme: .dark, automatic: true,
+                              token: String(repeating: "s", count: 48))
+            let restored = AdminWindow(keyStore: MemoryDeviceKeyStore(),
+                                       preferences: AppSettings(defaults: defaults, vault: vault))
+            restored.restoreLogin()
+            await restored.waitForIdle()
+            guard restored.connected, restored.rows.count == 2, ProxyList.shared.items.isEmpty else {
+                print("FAIL: saved login should restore management only")
+                exit(1)
+            }
+            restored.disconnect()
+            try restored.savePreferences(location: location, theme: .light, automatic: true, token: "")
+            guard !restored.connected && !restored.connecting else { exit(1) }
+            let rejected = try WorkerLocation(address: address, admin: "/denied", relay: "/tunnel")
+            try restored.savePreferences(location: rejected, theme: .system, automatic: true,
+                                         token: String(repeating: "x", count: 48))
+            await restored.waitForIdle()
+            guard !restored.connected, restored.token.isEmpty, restored.status.contains("密钥") else { exit(1) }
+            print("PASS: custom management path, login restoration, theme change and failed login")
             print("PASS: management window connects to stub and renders list")
             print("PASS: refresh keeps selection, protects draft and updates rows")
         } catch {
@@ -703,6 +815,7 @@ private struct AdminView: View {
                 connectPanel
             }
         }
+        .sheet(isPresented: $model.showingSettings) { SettingsWindow(model: model) }
         .frame(minWidth: 880, minHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -715,17 +828,20 @@ private struct AdminView: View {
                 Circle()
                     .fill(model.connected ? Color.accentColor : Color(nsColor: .systemGray))
                     .frame(width: 8, height: 8)
-                Text(model.connected ? "已连接" : "未连接")
+                Text(model.connected ? "已连接" : model.connecting ? "连接中" : "未连接")
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(model.connected ? Color.primary : Color.secondary)
             }
             .padding(.horizontal, 10).padding(.vertical, 4)
             .background(Capsule().fill(Color(nsColor: .controlBackgroundColor)))
-            Text(model.address)
-                .font(.system(size: 11)).foregroundStyle(.secondary)
-                .lineLimit(1).truncationMode(.middle).help(model.address)
             Spacer()
-            if model.busy { ProgressView().controlSize(.small) }
+            if model.busy || model.connecting { ProgressView().controlSize(.small) }
+            if !model.demo {
+                Button { model.showingSettings = true } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+                .help("设置 (⌘,)")
+            }
             if model.connected {
                 if model.issued == nil {
                     Button(model.showingHistory ? "返回设备" : "操作记录") { model.toggleHistory() }
@@ -761,25 +877,30 @@ private struct AdminView: View {
             Image(systemName: "antenna.radiowaves.left.and.right")
                 .font(.system(size: 64))
                 .foregroundStyle(.secondary)
-            VStack(spacing: 6) {
-                Text(model.demo ? "本地演示" : "连接到中继管理端").font(.title2)
-                Text(model.address)
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).help(model.address)
-            }
-            if model.demo {
-                Text("演示密钥已由启动器预置，可直接连接。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            Text(model.demo ? "本地演示" : model.configured ? "连接到管理端" : "设置管理连接")
+                .font(.title2)
+            if !model.configured {
+                Text("首次使用请先设置 Worker 地址和管理员密钥。")
+                    .foregroundStyle(.secondary)
+                Button("打开设置…") { model.showingSettings = true }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+            } else if model.connecting {
+                Button("取消连接") { model.disconnect() }
             } else {
-                SecureField("管理员密钥（仅本次连接）", text: $model.token)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 320)
-                    .onSubmit { model.connect() }
+                if model.demo {
+                    Text("演示密钥已由启动器预置，可直接连接。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    SecureField("管理员密钥（仅本次连接）", text: $model.token)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 320)
+                        .onSubmit { if !model.token.isEmpty { model.connect() } }
+                }
+                Button("连接") { model.connect() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.busy || (!model.demo && model.token.isEmpty))
             }
-            Button(model.busy ? "连接中…" : "连接") { model.connect() }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.busy || (!model.demo && model.token.isEmpty))
-            Text(model.status)
+            Text(model.status == "未连接" ? "" : model.status)
                 .font(.footnote)
                 .foregroundStyle(model.status.contains("无权限") ? Color.orange : Color.secondary)
                 .multilineTextAlignment(.center)
@@ -859,8 +980,9 @@ private struct AdminView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 220)
-                .padding(.bottom, 12)
+                .accessibilityLabel("详情页")
+                .fixedSize()
+                .padding(.bottom, 18)
             }
             Group {
                 if let issued = model.issued { issuedCard(issued) }
@@ -878,59 +1000,61 @@ private struct AdminView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .padding(16)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
     }
 
     private func deviceSection(_ device: AdminSnapshot.Device) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(alignment: .bottom, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("设备名称").font(.caption).foregroundStyle(.secondary)
+        ScrollView {
+            DetailPanel(name: device.name, icon: "desktopcomputer",
+                        state: device.revoked ? "已停用" : device.online ? "在线" : "离线",
+                        color: device.online && !device.revoked ? .green : .secondary) {
+                SettingsRow("设备名称") {
                     TextField("设备名称", text: $model.draftName)
                         .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: SettingsRowMetrics.fieldWidth)
+                    Button("保存名称") { model.rename(device, to: model.draftName) }
+                        .disabled(model.busy || device.revoked || model.draftName.isEmpty)
                 }
-                Button("保存名称") { model.rename(device, to: model.draftName) }
-                    .disabled(model.busy || device.revoked || model.draftName.isEmpty)
-                Spacer(minLength: 0)
-            }
-            VStack(spacing: 0) {
-                fieldRow("device_id", device.device_id)
-                fieldRow("record_id", device.record_id)
-                fieldRow("创建时间", Self.utcTime(ms: device.created_ms))
-                fieldRow("版本 · 状态", "v\(device.revision) · \(device.revoked ? "已停用" : device.online ? "在线" : "离线")")
-                fieldRow("最近上报", device.last_seen_ms == 0 ? "尚未上报" : Self.utcTime(ms: device.last_seen_ms))
-                fieldRow("sides", "npc \(device.sides.npc) · mac \(device.sides.mac)")
-            }
-            HStack(spacing: 12) {
-                Button {
-                    model.confirm(device, remove: false)
-                } label: {
-                    Label("轮换密钥", systemImage: "arrow.triangle.2.circlepath")
+                .controlSize(.large)
+                fieldRow("设备 ID", device.device_id)
+                fieldRow("记录 ID", device.record_id)
+                Divider().padding(.vertical, 2)
+                fieldRow("创建时间", Self.deviceTime(ms: device.created_ms))
+                fieldRow("最近上报", device.last_seen_ms == 0 ? "尚未上报" : Self.deviceTime(ms: device.last_seen_ms))
+                fieldRow("记录版本", "v\(String(device.revision))")
+                SettingsRow("连接状态") {
+                    Text(device.sides.npc ? "NPC 已连接" : "NPC 未连接")
+                    Text("·").foregroundStyle(.secondary)
+                    Text(device.sides.mac ? "Mac 已连接" : "Mac 未连接")
                 }
-                Button(role: .destructive) {
-                    model.confirm(device, remove: true)
-                } label: {
-                    Label("删除设备", systemImage: "trash")
+                Divider().padding(.vertical, 2)
+                HStack(spacing: 12) {
+                    Button {
+                        model.confirm(device, remove: false)
+                    } label: {
+                        Label("轮换密钥", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Spacer()
+                    Button(role: .destructive) {
+                        model.confirm(device, remove: true)
+                    } label: {
+                        Label("删除设备", systemImage: "trash").foregroundStyle(.red)
+                    }
                 }
-                Spacer()
+                .disabled(model.busy)
             }
-            .disabled(model.busy)
         }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
     }
 
     private func fieldRow(_ title: String, _ value: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(title).font(.footnote).foregroundStyle(.secondary)
-                .frame(width: 96, alignment: .leading)
+        SettingsRow(title) {
             Text(value)
-                .font(.system(.footnote, design: .monospaced))
+                .font(.system(.callout, design: .monospaced))
                 .textSelection(.enabled)
                 .lineLimit(1).truncationMode(.middle)
-            Spacer(minLength: 0)
+                .help(value)
         }
-        .padding(.vertical, 6)
     }
 
     private func issuedCard(_ issued: AdminClient.Issued) -> some View {
@@ -996,12 +1120,12 @@ private struct AdminView: View {
         .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
     }
 
-    /// UTC ISO8601（毫秒 + Z）；与 AdminAudit.utcTime 同算法，避免格式化器毫秒截断。
-    private static func utcTime(ms: Int64) -> String {
+    /// 设备详情固定使用东八区，毫秒直接取自原始时间戳。
+    private static func deviceTime(ms: Int64) -> String {
         let comps = Calendar(identifier: .gregorian).dateComponents(
-            in: TimeZone(secondsFromGMT: 0)!,
+            in: TimeZone(secondsFromGMT: 8 * 3600)!,
             from: Date(timeIntervalSince1970: TimeInterval(ms / 1000)))
-        return String(format: "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+        return String(format: "%04d-%02d-%02d %02d:%02d:%02d.%03d +08:00",
                       comps.year ?? 0, comps.month ?? 0, comps.day ?? 0,
                       comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0, Int(ms % 1000))
     }
@@ -1053,6 +1177,116 @@ private struct VisualEffectView: NSViewRepresentable {
     }
 }
 
+// 设备和代理共用标题、标签列与操作区基线。
+private enum SettingsRowMetrics {
+    static let labelWidth: CGFloat = 80
+    static let gap: CGFloat = 12
+    static let fieldWidth: CGFloat = 320
+    static let inset = labelWidth + gap
+}
+
+private struct SettingsRow<Content: View>: View {
+    let title: String
+    let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(spacing: SettingsRowMetrics.gap) {
+            Text(title).foregroundStyle(.secondary)
+                .frame(width: SettingsRowMetrics.labelWidth, alignment: .leading)
+            content
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct DetailPanel<Content: View>: View {
+    let name: String
+    let icon: String
+    let state: String
+    let color: Color
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 34, height: 34)
+                    .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+                    .accessibilityHidden(true)
+                Text(name).font(.title3.weight(.semibold))
+                    .lineLimit(1).truncationMode(.middle).help(name)
+                Spacer(minLength: 4)
+                HStack(spacing: 6) {
+                    Circle().fill(color).frame(width: 7, height: 7)
+                    Text(state).font(.callout.weight(.medium))
+                }
+                .fixedSize()
+                .padding(.horizontal, 10).padding(.vertical, 5)
+                .background(color.opacity(0.10), in: Capsule())
+            }
+            .padding(.vertical, 16)
+            Divider()
+            VStack(alignment: .leading, spacing: 14) { content }
+                .padding(.vertical, 22)
+        }
+        .padding(.horizontal, 22)
+        // R13E：卡片宽度弹性撑满可用宽度（不再固定 760 上限）。
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.primary.opacity(0.10)))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct ProxySettingsFields: View {
+    @Binding var port: String
+    @Binding var username: String
+    @Binding var password: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SettingsRow("监听端口") {
+                TextField("1080", text: $port)
+                    .accessibilityLabel("监听端口")
+            }
+            SettingsRow("用户名") {
+                TextField("可选", text: $username)
+                    .accessibilityLabel("用户名")
+            }
+            SettingsRow("密码") {
+                SecureField("可选", text: $password)
+                    .accessibilityLabel("密码")
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        .controlSize(.large)
+        .frame(maxWidth: SettingsRowMetrics.inset + SettingsRowMetrics.fieldWidth)
+    }
+}
+
+private struct ProxyAction: View {
+    let title: String
+    let icon: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .frame(minWidth: 78)
+        }
+        .buttonStyle(.borderedProminent)
+        .controlSize(.large)
+        .fixedSize()
+    }
+}
+
 /// R12I：详情区「本机代理」标签：与 ⌘P 窗口共享同一 ProxyList 的快捷配置。
 /// R12J：密钥可从钥匙串按选中设备填充（可手动覆盖，来源提示）。
 private struct ProxyTab: View {
@@ -1067,11 +1301,14 @@ private struct ProxyTab: View {
 
     var body: some View {
         if let device = model.selectedDevice {
-            VStack(alignment: .leading, spacing: 12) {
-                DeviceProxyCard(device: device, item: deviceItem, list: list, model: model)
-                Spacer(minLength: 0)
+            // R13E：GeometryReader 提供可用高度，代理卡与「最近请求」日志随窗口自适应。
+            GeometryReader { proxy in
+                ScrollView {
+                    DeviceProxyCard(device: device, item: deviceItem, list: list, model: model,
+                                    availableHeight: proxy.size.height)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
             }
-            .padding(4)
         } else {
             VStack(spacing: 12) {
                 Image(systemName: "network")
@@ -1084,78 +1321,42 @@ private struct ProxyTab: View {
     }
 }
 
-/// R12M：设备代理卡——按侧栏选中设备组织：钥匙串有密一键启动；无存密走
-/// 「轮换密钥并启动」（免输入）；手动粘贴为回退路径。表单 64pt 尾对齐标签列。
 private struct DeviceProxyCard: View {
     let device: AdminSnapshot.Device
     let item: ProxyController?
     @ObservedObject var list: ProxyList
     @ObservedObject var model: AdminWindow
+    /// R13E：代理页可用高度（GeometryReader 提供），供请求日志自适应。
+    var availableHeight: CGFloat = 480
 
     private var storedKey: String? { model.keyStore.load(record: device.record_id) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(device.name).font(.headline)
-                Spacer()
-                if let item, item.running {
-                    Text("127.0.0.1:\(String(item.listenPort))").font(.system(.callout, design: .monospaced))
-                    Text("运行中").font(.callout).foregroundStyle(Color(nsColor: .systemGreen))
-                        .frame(width: 52, alignment: .trailing)
-                } else {
-                    Text("未启动").font(.callout).foregroundStyle(.secondary)
-                        .frame(width: 52, alignment: .trailing)
-                }
-            }
-            Divider()
+        let running = item?.running == true
+        let starting = item?.starting == true
+        return DetailPanel(name: device.name, icon: "network",
+                           state: running ? "运行中" : starting ? "连接中" : "未启动",
+                           color: running ? .green : starting ? .accentColor : .secondary) {
             if let item {
-                DeviceProxyItemCard(item: item, list: list, model: model, device: device)
+                DeviceProxyItemCard(item: item, list: list, model: model, device: device,
+                                    availableHeight: availableHeight)
             } else {
-                noEntryControls
+                ProxySettingsFields(port: $model.draftPort, username: $model.draftUser, password: $model.draftPass)
+                VStack(alignment: .leading, spacing: 10) {
+                    if storedKey != nil {
+                        ProxyAction(title: "启动", icon: "play.fill", action: beginStart)
+                    } else {
+                        ProxyAction(title: "轮换密钥并启动", icon: "arrow.triangle.2.circlepath", action: rotateAndStart)
+                            .disabled(!model.connected || model.busy)
+                        if model.connected {
+                            Text("本机未保存设备密钥。轮换后旧密钥会失效。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.leading, SettingsRowMetrics.inset)
             }
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
-    }
-
-    @ViewBuilder
-    private var noEntryControls: some View {
-        formRow("监听端口") {
-            TextField("1080", text: $model.draftPort)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 84)
-        }
-        formRow("用户名") {
-            TextField("可选，留空即无鉴权", text: $model.draftUser)
-                .textFieldStyle(.roundedBorder).frame(width: 160)
-        }
-        formRow("密码") {
-            SecureField("可选", text: $model.draftPass)
-                .textFieldStyle(.roundedBorder).frame(width: 160)
-        }
-        HStack(spacing: 12) {
-            if storedKey != nil {
-                Button("启动") { beginStart() }.buttonStyle(.borderedProminent)
-            } else {
-                Button("轮换密钥并启动") { rotateAndStart() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.connected || model.busy)
-            }
-            if model.connected {
-                Text("鉴权已由管理密钥完成；钥匙串无存档的旧设备用轮换补发。")
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            Spacer()
-        }
-    }
-
-    private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).font(.callout).foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
         }
     }
 
@@ -1181,6 +1382,8 @@ private struct DeviceProxyItemCard: View {
     @ObservedObject var list: ProxyList
     let model: AdminWindow
     let device: AdminSnapshot.Device
+    /// R13E：代理页可用高度，请求日志高度随之自适应。
+    var availableHeight: CGFloat = 480
 
     private var storedKey: String? { model.keyStore.load(record: device.record_id) }
     private var readyKey: Bool {
@@ -1190,53 +1393,44 @@ private struct DeviceProxyItemCard: View {
     }
 
     var body: some View {
+        ProxySettingsFields(port: $item.portText, username: $item.username, password: $item.password)
+            .disabled(item.busy)
         VStack(alignment: .leading, spacing: 10) {
-            formRow("监听端口") {
-                TextField("1080", text: $item.portText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 84)
-                    .disabled(item.busy)
-            }
-            formRow("用户名") {
-                TextField("可选，留空即无鉴权", text: $item.username)
-                    .textFieldStyle(.roundedBorder).frame(width: 160).disabled(item.busy)
-            }
-            formRow("密码") {
-                SecureField("可选", text: $item.password)
-                    .textFieldStyle(.roundedBorder).frame(width: 160).disabled(item.busy)
-            }
-            HStack(spacing: 12) {
-                if item.busy {
+            if item.running {
+                HStack(spacing: 12) {
+                    ProxyAction(title: "停止", icon: "stop.fill") { item.stop() }
+                        .tint(.red)
+                    Text("127.0.0.1:\(String(item.listenPort))")
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            } else if item.starting {
+                HStack(spacing: 12) {
+                    Button("取消") { item.stop() }.controlSize(.large)
                     ProgressView().controlSize(.small)
-                    if item.running {
-                        Button("停止") { item.stop() }.buttonStyle(.borderedProminent)
-                    } else {
-                        Button("取消") { item.stop() }
-                    }
-                } else if readyKey {
-                    Button("启动") { if item.keyHex.isEmpty, let stored = storedKey { item.keyHex = stored }; list.start(item) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(list.problem(for: item) != nil)
-                } else {
-                    Button("轮换密钥并启动") {
-                        model.rotateAndStartProxy(device, port: item.requestedPort ?? 1080)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!model.connected || model.busy)
-                    DisclosureGroup("手动输入密钥") { manualKeyField }
                 }
-                Spacer()
-            }
-            HStack(spacing: 10) {
-                if let issue = list.problem(for: item), showIssue(issue) {
-                    Text(issue).font(.footnote).foregroundStyle(.orange)
-                } else if !item.statusText.isEmpty {
-                    Text(item.statusText).font(.footnote).foregroundStyle(.secondary)
+            } else if readyKey {
+                ProxyAction(title: "启动", icon: "play.fill") {
+                    if item.keyHex.isEmpty, let stored = storedKey { item.keyHex = stored }
+                    list.start(item)
                 }
-                Spacer()
+                .disabled(list.problem(for: item) != nil)
+            } else {
+                ProxyAction(title: "轮换密钥并启动", icon: "arrow.triangle.2.circlepath") {
+                    model.rotateAndStartProxy(device, port: item.requestedPort ?? 1080)
+                }
+                .disabled(!model.connected || model.busy)
+                DisclosureGroup("手动输入密钥") { manualKeyField }
             }
-            if !item.entries.isEmpty { requestLog }
+            if let issue = list.problem(for: item), showIssue(issue) {
+                Text(issue).font(.footnote).foregroundStyle(.orange)
+            } else if !item.busy && !item.statusText.isEmpty && item.statusText != "已停止" {
+                Text(item.statusText).font(.footnote).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+        .padding(.leading, SettingsRowMetrics.inset)
+        if !item.entries.isEmpty { requestLog }
     }
 
     /// 端口留空不算错误（默认 1080 由 start 兜底）。
@@ -1268,6 +1462,11 @@ private struct DeviceProxyItemCard: View {
         .padding(.top, 4)
     }
 
+    /// R13E：日志高度随窗口自适应（卡内其余内容约 340pt，保底 96、上限 720）。
+    private var logHeight: CGFloat {
+        min(max(availableHeight - 340, 96), 720)
+    }
+
     @ViewBuilder
     private var requestLog: some View {
         Divider()
@@ -1278,30 +1477,27 @@ private struct DeviceProxyItemCard: View {
                     ForEach(item.entries.reversed(), id: \.id) { entry in
                         HStack(spacing: 8) {
                             Text(entry.time).font(.system(.caption2, design: .monospaced))
+                                .fixedSize()
                                 .frame(width: 64, alignment: .leading)
+                            // R13E：长目标截断中段，不挤压时间与结果列。
                             Text(entry.target).font(.system(.caption2, design: .monospaced))
                                 .lineLimit(1).truncationMode(.middle)
-                            Spacer(minLength: 0)
+                                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                                .help(entry.target)
                             Text(entry.outcome.rawValue).font(.caption2)
                                 .foregroundStyle(entry.outcome == .established ? Color.secondary : Color.orange)
-                                .frame(width: 52, alignment: .trailing)
+                                .fixedSize()
+                                .frame(width: 60, alignment: .trailing)
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // R13E：右侧留出滚动条位置，不遮住结果列。
+                .padding(.trailing, 10)
             }
-            .frame(maxHeight: 156)
+            .frame(height: logHeight)
             .padding(8)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .windowBackgroundColor)))
-        }
-    }
-
-    private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(label).font(.callout).foregroundStyle(.secondary)
-                .frame(width: 64, alignment: .trailing)
-            content()
-            Spacer(minLength: 0)
         }
     }
 }

@@ -166,7 +166,7 @@ enum RelayFrame {
 /// relay-v1 mac 侧客户端：连接中继（本地 Miniflare 明文 ws 或真实 Cloudflare
 /// wss），完成 RFC6455 升级与 JSON 挑战应答（HMAC-SHA256 以 SHA256(设备密钥)
 /// 全 32 字节为钥，即注册指纹），随后按帧收发并维护虚拟流。WS 请求路径为
-/// <path>/<device_id>/mac：path 默认 /relay，由 build.sh 经 RELAY_WS_URL 编译期注入。
+/// <path>/<device_id>/mac：path 默认 /relay，由应用设置提供。
 /// R12G：OPEN 帧载荷携带 `host:port` 目标（openStream(target:)），由 NPC
 /// 按流拨号，不再依赖固定 -target。心跳 5 秒；不持久化。
 final class RelayClient {
