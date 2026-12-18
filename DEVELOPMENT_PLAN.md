@@ -202,6 +202,7 @@ P1～P5 对应技术设计第 6 节的五个阶段。P0 和 P6 补充工程准�
 | 2026-12-18 | R06 | 另一协调会话（归档） | R13A/B/C 本地通过 | 多 NPC 独立端口、双 Mac 并发、基础修复；make local-acceptance 全过 | 跨机与云端未测 | [R13A](coordination/R13A/RESULT.md) |
 | 2026-12-18 | R06 | Herdr 三位 Pi 与 Codex | R12G 本地通过 | OPEN 帧按流携带目标、移除 npc -target、多 NPC 按流路由、docs/operations.md | 真实设备与云端未测 | [R12G](coordination/R12G/RESULT.md) |
 | 2026-12-18 | P4-01 | Herdr 三位 Pi 与 Codex | R12H 本地通过 | 主窗口改造为 ChatGPT 风格真实管理端（移除 WKWebView 离线预览）、冒烟重写、61 项回归 | 真人视觉走查与真实中继观感待反馈 | [R12H](coordination/R12H/RESULT.md) |
+| 2026-12-18 | P4-01、R06 | Herdr 三位 Pi 与 Codex | R12I 本地通过 | 详情默认展示、设备/本机代理双标签、本机资料归拢、无感刷新、代理管理去演示数据；62 项回归 | 真人走查待反馈 | [R12I](coordination/R12I/RESULT.md) |
 | 2026-12-18 | R06、P6-03 | Herdr 三位 Pi 与 Codex | R13A 本地通过 | 修复离线误报、启动取消、撤销清理、固定后端确认、Mac 退出导致 NPC 结束、配置测试与 Wrangler 路径。完整本地验收、NPC 竞态检测和六平台交叉编译通过 | 固定服务限制仍在，云端及跨机未验收 | [R13A](coordination/R13A/RESULT.md) |
 | 2026-12-18 | R06、P6-03 | Herdr 三位 Pi 与 Codex | R13B 本地通过 | macOS 多 NPC 独立启停，1080、1081、1082 分别回传 A、B、C，端口冲突和关闭清理通过 | 各 NPC 使用固定服务，未测真实网络 | [R13B](coordination/R13B/RESULT.md) |
 | 2026-12-18 | R06、P6-03 | Herdr 三位 Pi 与 Codex | R13C 本地通过 | 两个 Mac 会话共享一台 NPC，流号隔离、单端超时、换钥与并发管理通过，完整本地验收、Go 竞态及六平台交叉编译通过 | 同机独立进程验证，未部署到云端，未测跨机 | [R13C](coordination/R13C/RESULT.md) |

@@ -87,6 +87,8 @@ struct MultiProxyTests {
         let keys = try JSONDecoder().decode([String].self, from: Data(readLine()!.utf8))
         let list = ProxyList()
         defer { list.close() }
+        // R12I：列表默认为空，自行添加三台（端口 1080/1081/1082）。
+        for _ in 0..<3 { list.add() }
         let items = list.items
         precondition(items.count == 3 && keys.count == 3)
         if !CommandLine.arguments.contains("--example-ports") {

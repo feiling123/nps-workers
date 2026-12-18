@@ -2,7 +2,9 @@
 // An optional --admin-path <path> argument moves both the stub and the Worker
 // to a custom management prefix; the prefix is handed to the child as an
 // extra --local-admin argument and through the ADMIN_PATH environment
-// variable so the client can address the custom routes.
+// variable so the client can address the custom routes. In --window-test the
+// stub advances the real list snapshot after the first round, so the later
+// refresh rounds must keep the client's selection and any draft.
 import {createServer} from 'node:http';
 import {randomBytes} from 'node:crypto';
 import {spawn} from 'node:child_process';
@@ -26,6 +28,8 @@ let redirected = false;
 let lostRotation = false;
 let auditReads = 0;
 let deviceReads = 0;
+let seededId = '';
+let advanced = false;
 const server = createServer(async (req, res) => {
   try {
     if (!(req.url === devicesRoot || req.url.startsWith(devicesRoot + '/')) &&
@@ -44,6 +48,21 @@ const server = createServer(async (req, res) => {
     if (req.url === '/unexpected') redirected = true;
     if (mode === '--window-test') {
       if (req.url === auditPath) auditReads++;
+      // Refresh scenario: the first two rounds belong to the conflict-recovery
+      // flow; from the third round on the stub advances the real snapshot
+      // (revision 2 → 3, changed name; deviceReads is still 2 when the third
+      // request arrives because it increments below). That round is also the
+      // deliberate disconnect-during-request case, so the advance runs before
+      // the delay and never depends on the response being delivered.
+      if (req.method === 'GET' && req.url === devicesRoot && deviceReads === 2 && !advanced) {
+        advanced = true;
+        const change = await mf.dispatchFetch('https://relay.test' + devicesRoot + '/' + seededId, {
+          method:'PATCH', headers:{authorization:'Bearer ' + key, 'content-type':'application/json', 'if-match':'"2"'},
+          body:JSON.stringify({name:'演示设备改名'})
+        });
+        assert.equal(change.status, 204, 'advance snapshot');
+        await change.body?.cancel();
+      }
       if (req.url === devicesRoot && ++deviceReads > 2) {
         await new Promise(resolve => setTimeout(resolve, 250));
         if (res.destroyed) return;
@@ -86,7 +105,7 @@ try {
       body:JSON.stringify({name:'演示设备'})
     });
     assert.equal(seed.status,201);
-    await seed.body?.cancel();
+    seededId = (await seed.json()).device_id;
   }
   const child = spawn(mode === '--client' ? 'build/admin-client-tests' : 'build/NPS Management.app/Contents/MacOS/NPSManagement',
     clientArgs, {stdio:['pipe','inherit','inherit'], timeout:mode === '--demo' ? 0 : 30000,
@@ -101,7 +120,9 @@ try {
   if (mode === '--client') assert.ok(lostRotation);
   if (mode === '--window-test') {
     assert.equal(auditReads,1);
-    assert.equal(deviceReads,3);
+    // The original three-read flow stays; the refresh scenario may add rounds.
+    assert.ok(deviceReads >= 3, 'device list rounds: ' + deviceReads);
+    assert.ok(advanced, 'snapshot advanced between refresh rounds');
   }
 } finally {
   server.close();

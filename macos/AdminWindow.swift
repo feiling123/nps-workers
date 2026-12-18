@@ -2,6 +2,22 @@ import AppKit
 import Darwin
 import SwiftUI
 
+/// R12I：详情区标签（设备 / 本机代理）。
+enum AdminDetailTab: String, CaseIterable, Identifiable {
+    case device = "设备"
+    case proxy = "本机代理"
+    var id: String { rawValue }
+}
+
+/// R12I：主窗口「本机」分区入口回调（由 Main 注入打开既有窗口；默认空操作）。
+@MainActor
+final class LocalHub {
+    var showNotes: () -> Void = {}
+    var showReport: () -> Void = {}
+    var showCapture: () -> Void = {}
+    var showTool: () -> Void = {}
+}
+
 @MainActor
 final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var token = ""
@@ -9,6 +25,10 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     @Published var draftName = ""
     /// R12H：侧栏选中设备（按 record_id）；断开时清空。
     @Published var selection: String?
+    /// R12I：详情区标签（设备 / 本机代理）。
+    @Published var detailTab: AdminDetailTab = .device
+    /// R12I：主窗口「本机」分区入口回调。
+    let hub = LocalHub()
     @Published private(set) var rows: [AdminSnapshot.Device] = []
     @Published private(set) var status = "未连接"
     @Published private(set) var connected = false
@@ -26,6 +46,18 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
     /// 状态栏展示：管理 host+path（本地演示显示桩端点）。
     var address: String {
         demo ? client.endpoint.absoluteString : "\(RelayConfig.adminHost)\(RelayConfig.adminPath)"
+    }
+
+    /// R12I：当前选中设备（按 record_id）。
+    var selectedDevice: AdminSnapshot.Device? {
+        guard let selection else { return nil }
+        return rows.first { $0.record_id == selection }
+    }
+
+    /// R12I：点击侧栏行：选中并重置名称草稿（详情默认展示完整信息）。
+    func select(_ recordID: String) {
+        selection = recordID
+        draftName = rows.first { $0.record_id == recordID }?.name ?? ""
     }
 
     init(localPort: UInt16? = nil, adminPath: String = "/admin") {
@@ -113,6 +145,7 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
         token = ""
         query = ""
         selection = nil
+        draftName = ""
         rows = []
         showingHistory = false
         events = []
@@ -184,6 +217,14 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                 let snapshot = try await client.list(token)
                 try Task.checkCancellation()
                 rows = snapshot.devices
+                // R12I：按 record_id 对齐的无感刷新——保留选中；选中失效时改选首台。
+                if let selection, !rows.contains(where: { $0.record_id == selection }) {
+                    self.selection = rows.first?.record_id
+                }
+                // 草稿保护：仅在草稿为空或与当前名称一致时同步，编辑中不覆盖。
+                if let device = selectedDevice, draftName.isEmpty || draftName == device.name {
+                    draftName = device.name
+                }
                 status = "在线 \(rows.filter(\.online).count) / \(rows.count) 台 · 每 5 秒刷新"
             } catch {
                 if Task.isCancelled { return }
@@ -332,15 +373,29 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
         await job?.value
     }
 
-    /// R12H 冒烟：空列表 → 连接面板 → 合成桩连接 → 列表渲染 → 断开。
-    /// 复用 AdminHttpStub（仅回环合成数据），不触真实网络。
+    /// R12H/R12I 冒烟：空列表 → 连接面板 → 合成桩连接 → 列表渲染 →
+    /// 二次响应后选中保持与草稿保护 → 断开。复用 AdminHttpStub（仅回环合成数据）。
     static func smokeStubConnection() async {
-        let one = #"{"record_id":"11111111111111111111111111111111","device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"冒烟设备一","created_ms":500,"revision":1,"revoked":false,"online":true,"last_seen_ms":800,"sides":{"npc":true,"mac":false}}"#
+        final class Phase {
+            private let lock = NSLock()
+            private var count = 0
+            func next() -> Int {
+                lock.lock(); defer { lock.unlock() }
+                count += 1
+                return count
+            }
+        }
+        let oneV1 = #"{"record_id":"11111111111111111111111111111111","device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"冒烟设备一","created_ms":500,"revision":1,"revoked":false,"online":true,"last_seen_ms":800,"sides":{"npc":true,"mac":false}}"#
+        let oneV2 = #"{"record_id":"11111111111111111111111111111111","device_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"冒烟设备一改","created_ms":500,"revision":2,"revoked":false,"online":true,"last_seen_ms":900,"sides":{"npc":true,"mac":false}}"#
         let two = #"{"record_id":"22222222222222222222222222222222","device_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","name":"冒烟设备二","created_ms":400,"revision":1,"revoked":true,"online":false,"last_seen_ms":0,"sides":{"npc":false,"mac":false}}"#
-        let snapshot = #"{"now_ms":1000,"devices":["# + one + "," + two + "]}"
+        let listOne = #"{"now_ms":1000,"devices":["# + oneV1 + "," + two + "]}"
+        let listTwo = #"{"now_ms":2000,"devices":["# + oneV2 + "," + two + "]}"
         do {
+            let phase = Phase()
             let stub = try AdminHttpStub { (method: String, path: String) -> (Int, String) in
-                if method == "GET", path == "/admin/devices" { return (200, snapshot) }
+                if method == "GET", path == "/admin/devices" {
+                    return (200, phase.next() == 1 ? listOne : listTwo)
+                }
                 return (404, "")
             }
             let window = AdminWindow(localPort: stub.port)
@@ -352,9 +407,29 @@ final class AdminWindow: NSObject, ObservableObject, NSWindowDelegate {
                 print("FAIL: management window synthetic list rendering")
                 exit(1)
             }
+            // R12I：二次响应后选中保持、草稿不被覆盖。
+            let first = window.rows[0].record_id
+            window.select(first)
+            window.draftName = "未保存草稿"
+            window.refresh()
+            await window.waitForIdle()
+            guard window.rows.first?.revision == 2, window.selection == first,
+                  window.draftName == "未保存草稿" else {
+                print("FAIL: refresh must keep selection and protect draft")
+                exit(1)
+            }
+            // 草稿为空时同步到最新名称。
+            window.draftName = ""
+            window.refresh()
+            await window.waitForIdle()
+            guard window.draftName == "冒烟设备一改" else {
+                print("FAIL: empty draft should sync to latest name")
+                exit(1)
+            }
             window.disconnect()
             stub.stop()
             print("PASS: management window connects to stub and renders list")
+            print("PASS: refresh keeps selection, protects draft and updates rows")
         } catch {
             print("FAIL: management smoke stub could not start")
             exit(1)
@@ -486,22 +561,7 @@ private struct AdminView: View {
         }
         .frame(minWidth: 880, minHeight: 560)
         .background(Color(nsColor: .windowBackgroundColor))
-        .onChange(of: model.rows.count) { _ in
-            if model.selection == nil || !model.rows.contains(where: { $0.record_id == model.selection }) {
-                model.selection = model.rows.first?.record_id
-            }
-        }
-        .onChange(of: model.selection) { _ in syncDraft() }
-        .onChange(of: selectedDevice?.revision) { _ in syncDraft() }
-        .onAppear { syncDraft() }
     }
-
-    private var selectedDevice: AdminSnapshot.Device? {
-        guard let selection = model.selection else { return nil }
-        return model.rows.first { $0.record_id == selection }
-    }
-
-    private func syncDraft() { model.draftName = selectedDevice?.name ?? "" }
 
     // MARK: 顶栏
 
@@ -603,7 +663,7 @@ private struct AdminView: View {
                     ForEach(filteredDevices, id: \.record_id) { device in
                         DeviceRow(device: device)
                             .contentShape(Rectangle())
-                            .onTapGesture { model.selection = device.record_id }
+                            .onTapGesture { model.select(device.record_id) }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 6)
                             .background(
@@ -628,6 +688,12 @@ private struct AdminView: View {
                 Text(model.demo ? "仅限本机试用，关闭窗口会删除演示设备和临时密钥。"
                      : "此窗口只显示所连接中继的设备。关闭窗口会清除本次管理凭证。")
                     .font(.caption2).foregroundStyle(.secondary)
+                Divider()
+                Text("本机").font(.caption).foregroundStyle(.secondary)
+                hubRow("设备笔记", "note.text", model.hub.showNotes)
+                hubRow("状态报告", "doc.text.magnifyingglass", model.hub.showReport)
+                hubRow("本机采集", "dot.scope", model.hub.showCapture)
+                hubRow("离线清单工具", "shippingbox", model.hub.showTool)
             }
             .padding(12)
         }
@@ -642,24 +708,45 @@ private struct AdminView: View {
         }
     }
 
+    /// R12I：「本机」分区入口行（点击打开既有窗口，不重写内容）。
+    private func hubRow(_ title: String, _ symbol: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .padding(.vertical, 3)
+    }
+
     // MARK: 详情
 
     private var detail: some View {
-        Group {
-            if let issued = model.issued { issuedCard(issued) }
-            else if model.showingHistory { historyCard }
-            else if let device = selectedDevice { deviceSection(device) }
-            else {
-                VStack(spacing: 10) {
-                    Image(systemName: "sidebar.leading")
-                        .font(.system(size: 40)).foregroundStyle(.secondary)
-                    Text("从左侧选择设备查看详情").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            if model.connected, model.issued == nil, !model.showingHistory {
+                Picker("视图", selection: $model.detailTab) {
+                    ForEach(AdminDetailTab.allCases) { tab in Text(tab.rawValue).tag(tab) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .pickerStyle(.segmented)
+                .frame(width: 220)
+                .padding(.bottom, 12)
             }
+            Group {
+                if let issued = model.issued { issuedCard(issued) }
+                else if model.showingHistory { historyCard }
+                else if model.detailTab == .proxy { ProxyTab(list: ProxyList.shared) }
+                else if let device = model.selectedDevice { deviceSection(device) }
+                else {
+                    VStack(spacing: 10) {
+                        Image(systemName: "sidebar.leading")
+                            .font(.system(size: 40)).foregroundStyle(.secondary)
+                        Text("从左侧选择设备").foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func deviceSection(_ device: AdminSnapshot.Device) -> some View {
@@ -831,5 +918,90 @@ private struct VisualEffectView: NSViewRepresentable {
     }
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
         view.material = material
+    }
+}
+
+/// R12I：详情区「本机代理」标签：与 ⌘P 窗口共享同一 ProxyList 的快捷配置。
+private struct ProxyTab: View {
+    @ObservedObject var list: ProxyList
+
+    var body: some View {
+        if list.items.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "network")
+                    .font(.system(size: 40)).foregroundStyle(.secondary)
+                Text("尚无本机代理。添加一条，把本机 SOCKS5/HTTP 出口指向设备。")
+                    .foregroundStyle(.secondary)
+                Button {
+                    list.add()
+                } label: {
+                    Label("添加本机代理", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("代理", selection: $list.selectedID) {
+                    ForEach(list.items) { item in
+                        Text("\(item.displayName) · 127.0.0.1:\(item.portText)")
+                            .lineLimit(1)
+                            .tag(Optional(item.id))
+                    }
+                }
+                .frame(maxWidth: 360)
+                if let item = list.selected {
+                    ProxyQuickCard(item: item, list: list)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+}
+
+/// R12I：本机代理快捷卡：端口、密钥、启停与运行状态（复用 ProxyController/ProxyList 引擎）。
+private struct ProxyQuickCard: View {
+    @ObservedObject var item: ProxyController
+    @ObservedObject var list: ProxyList
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("本机监听端口").font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Text("127.0.0.1:").monospacedDigit().foregroundStyle(.secondary)
+                        TextField("1080", text: $item.portText)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                            .disabled(item.busy)
+                    }
+                }
+                Button(item.busy ? "停止" : "启动") {
+                    if item.busy { item.stop() } else { list.start(item) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!item.busy && list.problem(for: item) != nil)
+                Spacer(minLength: 0)
+            }
+            SecureField("粘贴此 NPC 的 64 位设备密钥", text: $item.keyHex)
+                .textFieldStyle(.roundedBorder)
+                .disabled(item.busy)
+            HStack(spacing: 10) {
+                if item.busy { ProgressView().controlSize(.small) }
+                if item.running {
+                    Text("127.0.0.1:\(item.listenPort)")
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+                Text(item.statusText).font(.footnote).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            if let issue = list.problem(for: item) {
+                Text(issue).font(.footnote).foregroundStyle(.orange)
+            }
+        }
+        .padding(12)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
     }
 }

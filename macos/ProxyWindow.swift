@@ -3,7 +3,8 @@ import SwiftUI
 import CryptoKit
 import Combine
 
-/// 代理运行模式：本地演示（内存回显后端）或 Cloudflare 中继（真实 WSS）。
+/// 代理运行模式：Cloudflare 中继（真实 WSS）。R12I：UI 不再提供「本地演示」
+/// 选项，demo 仅保留给离线模型测试（ProxyListTests）使用。
 enum ProxyMode: String, CaseIterable, Identifiable {
     case demo = "本地演示"
     case cloudflare = "Cloudflare 中继"
@@ -30,7 +31,7 @@ final class ProxyController: ObservableObject, Identifiable {
               let port = UInt16(portText), port > 0 else { return nil }
         return port
     }
-    @Published var mode: ProxyMode = .demo
+    @Published var mode: ProxyMode = .cloudflare
     @Published var keyHex = ""
     @Published private(set) var running = false
     /// 启动中（异步握手/建监听）状态，与 running 互斥。
@@ -289,9 +290,11 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
     private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 870, height: 580),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
-    private let list = ProxyList()
+    /// R12I：默认与主窗口代理页共享同一 ProxyList；测试可注入独立实例。
+    private let list: ProxyList
 
-    override init() {
+    init(list: ProxyList = .shared) {
+        self.list = list
         super.init()
         window.title = "网络代理"
         window.delegate = self
@@ -312,8 +315,14 @@ final class ProxyWindow: NSObject, NSWindowDelegate {
     }
 
     /// 仅在应用自检中使用。窗口保持隐藏，不启动任何连接。
+    /// R12I：空列表起步，自行 add() 三台后沿用原断言。
     func checkUI() -> Bool {
         window.contentView?.layoutSubtreeIfNeeded()
+        guard list.items.isEmpty, list.selectedID == nil else { return false }
+        list.add()
+        list.add()
+        list.add()
+        list.selectedID = list.items.first?.id
         guard list.items.map(\.portText) == ["1080", "1081", "1082"],
               list.selected === list.items.first, list.runningCount == 0 else { return false }
         list.selectedID = list.items[1].id
@@ -444,11 +453,6 @@ private struct ProxyDetail: View {
             HStack {
                 Text(item.displayName).font(.title2.bold()).lineLimit(1)
                 Spacer()
-                Picker("模式", selection: $item.mode) {
-                    ForEach(ProxyMode.allCases) { mode in Text(mode.rawValue).tag(mode) }
-                }
-                .pickerStyle(.segmented).labelsHidden().frame(width: 215)
-                .disabled(item.busy)
                 Button(action: confirmRemoval) { Image(systemName: "trash") }
                     .help("移除此本机代理")
             }

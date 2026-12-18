@@ -85,6 +85,12 @@ final class Preview: NSObject, NSApplicationDelegate {
             return
         }
 
+        // R12I：主窗口「本机」分区入口（打开既有窗口；菜单与快捷键全部保留）。
+        adminWindow.hub.showNotes = { [weak self] in self?.editor.show() }
+        adminWindow.hub.showReport = { [weak self] in self?.statusView.show() }
+        adminWindow.hub.showCapture = { [weak self] in self?.openCaptureWindow() }
+        adminWindow.hub.showTool = { ToolExport.show() }
+
         // R12H：主窗口即管理端（SwiftUI 原生窗口），不再加载 WKWebView 离线快照。
         if testing {
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) {
@@ -101,6 +107,14 @@ final class Preview: NSObject, NSApplicationDelegate {
     @objc private func showReport() { statusView.show() }
     @objc private func showAdmin() { adminWindow.show() }
     @objc private func showProxy() { proxyWindow.show() }
+
+    /// R12I：主窗口「本机采集」入口——打开既有的前台采集窗口。
+    private func openCaptureWindow() {
+        guard capture == nil else { return }
+        let session = CaptureWindow()
+        capture = session
+        session.start(testing: false)
+    }
     @objc private func savePortable() {
         guard editor.canTerminate() else { return }
         // Use a separate store so exporting cannot advance a stale editor revision.

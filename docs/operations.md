@@ -68,8 +68,10 @@ RELAY_WS_URL=wss://<域名>/<中继前缀>/ \
 
 - 编译期严格校验（域名/端口/路径/TLS：非回环强制 TLS），产物为本地临时签名（本机可用，未公证）。
 - 冒烟：`"build/NPS Management.app/Contents/MacOS/NPSManagement" --smoke-test`。
-- 使用：主窗口（⌘D 聚焦）输入 ADMIN_KEY，创建/轮换/删除设备并查看审计（密钥仅显示一次）；⌘P 代理窗口（多设备列表，默认 1080/1081/1082 端口，粘贴设备密钥启动；撤销/换钥即断）。
-- 本地全量回归：`GOPROXY=off make local-acceptance`（57 项 PASS，含 proxy-check 多 NPC/双 Mac 联调）。
+- 使用：主窗口（⌘D 聚焦）输入 ADMIN_KEY 连接后管理设备；点击侧栏设备行即在右侧默认显示完整详情卡（名称、device_id、record_id、创建时间、版本、在线状态、NPC/Mac 双端在线、最近上报），详情区为「设备 / 本机代理」两个标签页；侧栏下半部「本机」分区集中设备笔记、状态报告、本机采集与离线清单工具入口（菜单与快捷键不变）。
+- 刷新：设备列表每 5 秒按 record_id 差异更新，保留选中、滚动与搜索；正在编辑的名称草稿不会被刷新覆盖，弹窗或忙碌时跳过本轮；断开连接才清空列表。
+- 代理：代理列表启动为空，点「添加代理」设置端口（默认 1080 起按已运行数递增）并粘贴设备密钥启动；同一份列表由主窗口「本机代理」标签与 ⌘P 完整视图共享；撤销/换钥即断。
+- 本地全量回归：`GOPROXY=off make local-acceptance`（含 proxy-check 多 NPC/双 Mac 联调）。
 
 ## 3. NPC 设备端编译与部署
 
@@ -97,7 +99,7 @@ sh scripts/build-npc.sh <平台> https://<域名>/<中继前缀>/ <设备密钥6
 | 检查 | 命令 | 覆盖 |
 |---|---|---|
 | 全量 | `GOPROXY=off make local-acceptance` | 格式/静态/单元/迁移/CLI 预览/管理端冒烟（不含 WebKit）/采集/监测/清单/恢复 |
-| 管理端 | `GOPROXY=off make admin-check`（admin-client-check --window-test 不变） | 管理引擎、审计与主窗口复测 |
+| 管理端 | `GOPROXY=off make admin-check`（admin-client-check --window-test 不变） | 管理引擎、审计与主窗口复测（含差异刷新下的选中保持与草稿保护） |
 | 代理链路 | `GOPROXY=off make proxy-check` | 握手 28 + 状态机 10 + 回环 22 + 生命周期 + OPEN 目标编码 + Miniflare+npc E2E（150KB 跨帧）+ 多 NPC 三端口 + 双 Mac 并发 |
 | 中继单测 | `node --test cloud/relay/relay.test.mjs` | 38 项：双前缀路由、错误码、OPEN 载荷透传、多 Mac 流隔离、轮换断连 |
 | Go NPC | `GOPROXY=off go test -race ./npc/...` | 五形态 URL 解析、EventOpen.Target、按流拨号 |

@@ -54,10 +54,12 @@ struct ProxyListTests {
         let keyA = String(repeating: "a1", count: 32)
         let keyB = String(repeating: "b2", count: 32)
 
-        // 默认值。
+        // R12I：默认空列表，自行添加三台。
         let list = ProxyList()
-        check("默认三条", list.items.count == 3)
-        check("默认名称", list.items.map(\.name) == ["NPC-A", "NPC-B", "NPC-C"])
+        check("默认空列表", list.items.isEmpty && list.selectedID == nil)
+        for _ in 0..<3 { list.add() }
+        check("添加三条", list.items.count == 3)
+        check("默认名称", list.items.map(\.name) == ["代理 1", "代理 2", "代理 3"])
         check("默认端口", list.items.map(\.portText) == ["1080", "1081", "1082"])
         check("默认模式", list.items.allSatisfy { $0.mode == .cloudflare })
         check("默认未运行", list.items.allSatisfy { !$0.running && !$0.busy })

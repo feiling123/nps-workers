@@ -2,17 +2,20 @@ import Foundation
 import Combine
 
 /// 一个窗口内的本机映射。设备密钥仅由各自的控制器在内存中持有。
+/// R12I：默认空列表（空态引导在视图层）；主窗口代理页与 ⌘P 窗口
+/// 经 shared 共享同一实例。
 @MainActor
 final class ProxyList: ObservableObject {
+    /// R12I：主窗口「本机代理」页与 ⌘P 窗口共享的同一列表实例。
+    static let shared = ProxyList()
+
     @Published private(set) var items: [ProxyController] = []
     @Published var selectedID: UUID?
     private var observers: [UUID: AnyCancellable] = [:]
     private var serial = 0
 
-    init() {
-        for _ in 0..<3 { add() }
-        selectedID = items.first?.id
-    }
+    /// R12I：不再预置三台，按需 add()。
+    init() {}
 
     var selected: ProxyController? { items.first { $0.id == selectedID } }
     var runningCount: Int { items.filter(\.running).count }
@@ -24,7 +27,7 @@ final class ProxyList: ObservableObject {
         guard let port = (UInt16(1080)...UInt16.max).first(where: { !used.contains($0) }) else { return }
         let item = ProxyController()
         item.mode = .cloudflare
-        item.name = serial < 26 ? "NPC-" + String(UnicodeScalar(65 + serial)!) : "NPC-\(serial + 1)"
+        item.name = "代理 \(serial + 1)"
         serial += 1
         item.portText = String(port)
         // 侧栏计数和其他映射的冲突提示也需要跟随单台设备的变化。
