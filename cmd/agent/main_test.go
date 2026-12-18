@@ -25,10 +25,22 @@ func TestRender(t *testing.T) {
 			}
 		}
 	}
+	// 空清单：无合成设备，资源卡片与页面骨架仍在。
+	var b bytes.Buffer
+	if err := render(&b, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	s := b.String()
+	if strings.Count(s, "<tr data-state=") != 0 || strings.Count(s, "<article>") != 15 || !strings.Contains(s, "0 台设备") {
+		t.Fatal("empty preview incomplete")
+	}
+	if strings.Contains(s, "demo-01") {
+		t.Fatal("empty preview still carries demo devices")
+	}
 }
 func TestInvalidCount(t *testing.T) {
 	var b bytes.Buffer
-	if render(&b, 0, time.Time{}) == nil || b.Len() != 0 {
+	if render(&b, 2, time.Time{}) == nil || b.Len() != 0 {
 		t.Fatal("invalid input created output")
 	}
 }

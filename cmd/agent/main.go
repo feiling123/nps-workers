@@ -79,8 +79,9 @@ func withMetrics(w io.Writer, n int, now time.Time, events []auditRow, metrics [
 	for _, m := range metrics {
 		cards = append(cards, card{m.Current(now), alerts.Observe(m, now)})
 	}
-	if n != 1 && n != 5 && n != 30 {
-		return fmt.Errorf("设备数必须为 1、5 或 30")
+	// 0 为空清单：真实部署时烘入应用的管理首页不再携带合成设备。
+	if n != 0 && n != 1 && n != 5 && n != 30 {
+		return fmt.Errorf("设备数必须为 0、1、5 或 30")
 	}
 	t, err := template.New("dashboard").Funcs(template.FuncMap{"stamp": func(v time.Time) string {
 		if v.IsZero() {
@@ -101,7 +102,7 @@ func withMetrics(w io.Writer, n int, now time.Time, events []auditRow, metrics [
 	}{inventory.Filter(sample(n, now), ""), cards, now.UTC().Format("2006-01-02 15:04 UTC"), events, scenarios(), quota.Forecasts()})
 }
 func main() {
-	n := flag.Int("devices", 5, "模拟设备数 (1, 5, 30)")
+	n := flag.Int("devices", 5, "模拟设备数 (0=空清单, 1, 5, 30)")
 	audit := flag.Bool("demo-audit", false, "从标准输入读取合成审计摘要")
 	usage := flag.String("usage", "", "可选本地用量 JSON")
 	flag.Parse()

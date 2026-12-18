@@ -61,6 +61,7 @@ sh scripts/cloud-e2e.sh <域名> [中继路径前缀]   # 默认 /relay；未设
 
 ```sh
 make preview                       # 生成内置页面（必须先跑）
+go run ./cmd/agent -devices 0 > build/dashboard.html   # 可选：空清单，不携带合成设备
 RELAY_ADMIN_URL=https://<域名>/<管理前缀>/ \
 RELAY_WS_URL=wss://<域名>/<中继前缀>/ \
   sh macos/build.sh                # 产物 build/NPS Management.app

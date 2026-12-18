@@ -184,16 +184,22 @@ final class Preview: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         (() => {
           const count = () => document.querySelectorAll('#inventory tbody tr:not([hidden])').length;
           const total=count();
-          if (![1,5,30].includes(total)) return 'missing inventory';
-          const input=document.querySelector('#search');
-          input.value='demo-01'; input.dispatchEvent(new Event('input'));
-          if (count() !== 1) return 'filter';
-          document.querySelector('#inventory tr:not([hidden]) .device').click();
-          const detail = document.querySelector('#details');
-          if (!detail.open || !detail.textContent.includes('demo-01')) return 'detail';
-          detail.close();
-          document.querySelector('#reset').click();
-          if (count() !== total) return 'reset';
+          if (![0,1,5,30].includes(total)) return 'missing inventory';
+          if (total === 0) {
+            // 空清单构建：无合成设备，空态提示可见，无 demo 痕迹。
+            if (document.querySelector('#empty').hidden) return 'empty state';
+            if (document.body.innerText.includes('demo-')) return 'demo residue';
+          } else {
+            const input=document.querySelector('#search');
+            input.value='demo-01'; input.dispatchEvent(new Event('input'));
+            if (count() !== 1) return 'filter';
+            document.querySelector('#inventory tr:not([hidden]) .device').click();
+            const detail = document.querySelector('#details');
+            if (!detail.open || !detail.textContent.includes('demo-01')) return 'detail';
+            detail.close();
+            document.querySelector('#reset').click();
+            if (count() !== total) return 'reset';
+          }
           document.querySelector('#account-primary').click();
           if (document.querySelector('#account-state').textContent !== '身份复核') return 'account';
           if (document.querySelectorAll('article').length !== 15) return 'metrics';

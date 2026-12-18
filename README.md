@@ -94,7 +94,7 @@ GOPROXY=off make local-capture
 
 ## 本地启动
 
-在仓库根目录运行 `make preview`，用浏览器打开 [build/dashboard.html](build/dashboard.html)。默认 5 台。调整规模时运行 `go run ./cmd/agent -devices 30 > build/dashboard.html`，支持 1、5、30。
+在仓库根目录运行 `make preview`，用浏览器打开 [build/dashboard.html](build/dashboard.html)。默认 5 台。调整规模时运行 `go run ./cmd/agent -devices 30 > build/dashboard.html`，支持 0（空清单，真实部署建议）、5、30。
 
 运行 `make check` 检查格式、Go 静态分析、单元测试、内存 SQLite 迁移、预览构建和页面筛选逻辑。该命令将预览重生成为 30 台。测试不访问外部账户，每个数据库测试从新建内存库开始，结束自动释放。
 
