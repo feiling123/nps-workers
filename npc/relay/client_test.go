@@ -427,7 +427,8 @@ func TestClientHeartbeat(t *testing.T) {
 	}
 }
 
-// TestClientIdleTimeout 断流：服务器静默，IdleTimeout 内无入站即判离线。
+// TestClientIdleTimeout 断流：服务器静默，IdleTimeout 内无入站即判离线，
+// 报 ErrIdle 且兼容旧哨兵 ErrOffline。
 func TestClientIdleTimeout(t *testing.T) {
 	key := []byte("idle-key")
 	server := startRelayServer(t, key)
@@ -438,12 +439,16 @@ func TestClientIdleTimeout(t *testing.T) {
 	}
 	defer client.Close()
 	_, err = readEvent(t, client, 2*time.Second)
+	if !errors.Is(err, ErrIdle) {
+		t.Fatalf("静默服务器应报 ErrIdle: %v", err)
+	}
 	if !errors.Is(err, ErrOffline) {
-		t.Fatalf("静默服务器应判离线: %v", err)
+		t.Fatalf("ErrIdle 应兼容旧哨兵 ErrOffline: %v", err)
 	}
 }
 
-// TestClientServerClose 断流：对端发送 WebSocket Close 应判离线。
+// TestClientServerClose 断流：对端发送空 WebSocket Close（无状态码）
+// 应得到 Code=0 的 *CloseError（未提供），并兼容 ErrOffline 哨兵。
 func TestClientServerClose(t *testing.T) {
 	key := []byte("close-key")
 	server := startRelayServer(t, key)
@@ -455,18 +460,66 @@ func TestClientServerClose(t *testing.T) {
 	defer client.Close()
 	server.writeFrame(true, opClose, false, nil)
 	_, err = readEvent(t, client, 2*time.Second)
+	var closed *CloseError
+	if !errors.As(err, &closed) {
+		t.Fatalf("空 Close 帧应为 *CloseError: %v", err)
+	}
+	if closed.Code != 0 {
+		t.Fatalf("空 Close 帧状态码应为 0（未提供）: %d", closed.Code)
+	}
 	if !errors.Is(err, ErrOffline) {
 		t.Fatalf("服务器关闭应判离线: %v", err)
 	}
 }
 
-// TestClientHandshakeRejected 握手失败：密钥不符被服务器拒绝。
+// TestClientServerCloseCode 断流诊断：Close 帧携带状态码 4003 与不可信
+// 原因文本时，应得到 Code=4003 的 *CloseError，兼容 ErrOffline；错误文本
+// 只含白名单文案与数字码，不回显远端自由文本。
+func TestClientServerCloseCode(t *testing.T) {
+	key := []byte("close-code-key")
+	server := startRelayServer(t, key)
+	client, err := Dial(context.Background(), server.address(), "", key,
+		Config{Heartbeat: 5 * time.Second, IdleTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer client.Close()
+	// Close 载荷 = 2 字节大端状态码 + 不可信自由文本。
+	payload := append([]byte{0x0F, 0xA3}, []byte("untrusted reason\x00secret")...)
+	server.writeFrame(true, opClose, false, payload)
+	_, err = readEvent(t, client, 2*time.Second)
+	if err == nil {
+		t.Fatal("携带状态码的关闭应报错")
+	}
+	var closed *CloseError
+	if !errors.As(err, &closed) {
+		t.Fatalf("应为 *CloseError: %v", err)
+	}
+	if closed.Code != 4003 {
+		t.Fatalf("状态码应为 4003: %d", closed.Code)
+	}
+	if !errors.Is(err, ErrOffline) {
+		t.Fatalf("CloseError 应兼容 ErrOffline: %v", err)
+	}
+	if !strings.Contains(err.Error(), "4003") {
+		t.Fatalf("错误文本应含数字码 4003: %v", err)
+	}
+	if strings.Contains(err.Error(), "untrusted") || strings.Contains(err.Error(), "secret") {
+		t.Fatalf("错误文本不得回显远端自由文本: %v", err)
+	}
+}
+
+// TestClientHandshakeRejected 握手失败：密钥不符被服务器拒绝，报
+// ErrDenied 且兼容握手阶段旧哨兵 ErrHandshake。
 func TestClientHandshakeRejected(t *testing.T) {
 	server := startRelayServer(t, []byte("server-side-key"))
 	_, err := Dial(context.Background(), server.address(), "", []byte("device-key"),
 		Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: time.Second})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("错误密钥应报 ErrDenied: %v", err)
+	}
 	if !errors.Is(err, ErrHandshake) {
-		t.Fatalf("错误密钥应握手失败: %v", err)
+		t.Fatalf("ErrDenied 应兼容旧哨兵 ErrHandshake: %v", err)
 	}
 }
 
@@ -773,7 +826,8 @@ func TestClientOpenTarget(t *testing.T) {
 }
 
 // TestClientHandshakeProtocolVersion BUG-04：challenge 或 welcome 缺少
-// protocol 或版本不为 nps/2 时，握手以明确的版本不兼容错误失败。
+// protocol 或版本不为 nps/2 时，握手以明确的版本不兼容错误失败，报
+// ErrVersion 且兼容握手阶段旧哨兵 ErrHandshake。
 func TestClientHandshakeProtocolVersion(t *testing.T) {
 	cases := []struct {
 		name             string
@@ -789,8 +843,9 @@ func TestClientHandshakeProtocolVersion(t *testing.T) {
 		server := startRelayServerVersion(t, []byte("version-key"), c.challengeVersion, c.welcomeVersion)
 		_, err := Dial(context.Background(), server.address(), "", []byte("version-key"),
 			Config{Heartbeat: 40 * time.Millisecond, IdleTimeout: time.Second})
-		if err == nil || !errors.Is(err, ErrHandshake) || !strings.Contains(err.Error(), "不兼容") {
-			t.Fatalf("%s：应报版本不兼容的握手错误，得到 %v", c.name, err)
+		if err == nil || !errors.Is(err, ErrVersion) || !errors.Is(err, ErrHandshake) ||
+			!strings.Contains(err.Error(), "不兼容") {
+			t.Fatalf("%s：应报 ErrVersion 且兼容 ErrHandshake 的版本不兼容错误，得到 %v", c.name, err)
 		}
 	}
 }

@@ -119,7 +119,7 @@ func (c *Client) DeviceID() string { return c.deviceID }
 // handshake 执行 JSON 文本挑战应答：收 challenge，回 HMAC（键为
 // SHA256(设备密钥)全 32 字节），收 welcome/denied。
 func (c *Client) handshake() error {
-	fail := func(err error) error { return fmt.Errorf("%w: %v", ErrHandshake, err) }
+	fail := func(err error) error { return fmt.Errorf("%w: %w", ErrHandshake, err) }
 	readText := func() ([]byte, error) {
 		if err := c.ws.setReadDeadline(time.Now().Add(handshakeTimeout)); err != nil {
 			return nil, err
@@ -127,6 +127,9 @@ func (c *Client) handshake() error {
 		opcode, text, err := c.ws.readMessage()
 		if err != nil {
 			return nil, err
+		}
+		if opcode == opClose {
+			return nil, closeError(text)
 		}
 		if opcode != opText {
 			return nil, fmt.Errorf("握手阶段应为文本消息")
@@ -153,7 +156,7 @@ func (c *Client) handshake() error {
 		return fail(err)
 	}
 	if !accepted {
-		return fmt.Errorf("%w: 服务器拒绝", ErrHandshake)
+		return fail(ErrDenied)
 	}
 	return nil
 }
@@ -280,19 +283,20 @@ func (c *Client) readOne() (Event, error) {
 	opcode, message, err := c.ws.readMessage()
 	if err != nil {
 		if isTimeout(err) {
-			return Event{}, fmt.Errorf("%w: 无活动超时", ErrOffline)
+			return Event{}, ErrIdle
 		}
 		return Event{}, err
 	}
 	if opcode == opClose {
-		return Event{}, fmt.Errorf("%w: 服务器关闭连接", ErrOffline)
+		return Event{}, closeError(message)
 	}
 	if opcode != opBinary {
 		return Event{}, fmt.Errorf("仅接受二进制消息，收到 opcode 0x%x", opcode)
 	}
 	frame, err := ReadFrame(bytes.NewReader(message))
 	if err != nil {
-		return Event{}, err
+		// 此处 EOF 来自内存中的消息，不代表底层网络已经断开。
+		return Event{}, fmt.Errorf("%w: %w", errRelayFrame, err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -1,0 +1,1 @@
+仅改 npc/relay/handshake.go 与 handshake_test.go。定义 ErrVersion 和 ErrDenied 哨兵，提供中文固定文案。挑战或 welcome 的协议版本不兼容改用 ErrVersion，不插入对方字符串。denied 附带 reason 字符串 incompatible 时返回 ErrVersion，否则保留已有 false,nil，由协调者在 client.go 映射 ErrDenied。不得改变任何成功判定或其它认证规则。补离线测试含未信任文本不回显。报告 worker。

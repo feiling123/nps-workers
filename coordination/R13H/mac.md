@@ -1,0 +1,1 @@
+仅改 npc/relay/client_test.go。补现有本机模拟服务器的关闭诊断测试，覆盖 Close frame 携带 4003 及不可信文本，errors.As(err,&closed) 其中 var closed *CloseError，closed.Code==4003，errors.Is(err,ErrOffline)，错误文本不含自由文本。增强既有空关闭帧、空闲、认证拒绝、协议版本失败测试，核对 ErrIdle、ErrDenied 和 ErrVersion 及兼容旧哨兵。仅写测试，不能执行。报告 mac。

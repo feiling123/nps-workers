@@ -62,7 +62,7 @@ func main() {
 	cfg.ManualAck = true
 	client, err := relay.Dial(context.Background(), *ws, "/relay/"+deviceID+"/npc", key, cfg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "中继连接失败：", err)
+		fmt.Fprintln(os.Stderr, "中继连接失败：", relay.Diagnostic(err))
 		os.Exit(1)
 	}
 	if !silent {
@@ -78,7 +78,7 @@ func main() {
 	for {
 		event, err := client.Read()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "中继事件读取结束：", err)
+			fmt.Fprintln(os.Stderr, "中继事件读取结束：", relay.Diagnostic(err))
 			return
 		}
 		group.handle(event)
@@ -113,7 +113,7 @@ func (g *localStreams) handle(event relay.Event) {
 		_, portText, splitErr := net.SplitHostPort(event.Target)
 		port, portErr := strconv.Atoi(portText)
 		if splitErr != nil || portErr != nil || port == 0 {
-			fmt.Fprintln(os.Stderr, "非法流目标：", event.Target)
+			fmt.Fprintln(os.Stderr, "流目标格式无效")
 			_ = g.client.ResetStream(id)
 			return
 		}

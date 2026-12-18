@@ -119,7 +119,7 @@ func tlsClient(ctx context.Context, conn net.Conn, hostPort string, conf *tls.Co
 	secure := tls.Client(conn, conf)
 	if err := secure.HandshakeContext(ctx); err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("TLS 握手失败: %v", err)
+		return nil, fmt.Errorf("%w: %w", errTLS, err)
 	}
 	return secure, nil
 }
@@ -135,7 +135,7 @@ func wsDial(ctx context.Context, address, path string, tlsConf *tls.Config) (*ws
 	dialer := net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", hostPort)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接 %s: %v", hostPort, err)
+		return nil, fmt.Errorf("无法连接中继: %w", err)
 	}
 	if secure {
 		conn, err = tlsClient(ctx, conn, hostPort, tlsConf)
@@ -167,11 +167,11 @@ func wsDial(ctx context.Context, address, path string, tlsConf *tls.Config) (*ws
 	}
 	if code != "101" {
 		conn.Close()
-		return nil, fmt.Errorf("升级失败：状态 %s", code)
+		return nil, upgradeFailure(code)
 	}
 	if headers["sec-websocket-accept"] != wsAccept(encoded) {
 		conn.Close()
-		return nil, errors.New("升级失败：Sec-WebSocket-Accept 不匹配")
+		return nil, fmt.Errorf("%w：Sec-WebSocket-Accept 不匹配", errUpgrade)
 	}
 	return w, nil
 }

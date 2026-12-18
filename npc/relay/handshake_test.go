@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strings"
 	"testing"
@@ -130,7 +131,8 @@ func TestHandshakeResponse(t *testing.T) {
 }
 
 // TestParseVerdict 裁决解析：welcome（含 role 与 protocol）、denied（可
-// 无 protocol）、缺版本或旧版本的 welcome 报错、其余非法。
+// 无 protocol；reason=incompatible 返回 ErrVersion）、缺版本或旧版本的
+// welcome 报错、其余非法。
 func TestParseVerdict(t *testing.T) {
 	accepted, err := parseVerdict([]byte(`{"type":"welcome","protocol":"nps/2","role":"npc"}`))
 	if err != nil || !accepted {
@@ -142,8 +144,8 @@ func TestParseVerdict(t *testing.T) {
 	if accepted, err := parseVerdict([]byte(`{"type":"denied"}`)); err != nil || accepted {
 		t.Fatalf("denied 应拒绝: %v %v", accepted, err)
 	}
-	if accepted, err := parseVerdict([]byte(`{"type":"denied","reason":"incompatible"}`)); err != nil || accepted {
-		t.Fatalf("带 reason 的 denied 也应拒绝: %v %v", accepted, err)
+	if accepted, err := parseVerdict([]byte(`{"type":"denied","reason":"incompatible"}`)); accepted || !errors.Is(err, ErrVersion) {
+		t.Fatalf("reason=incompatible 的 denied 应返回 ErrVersion: %v %v", accepted, err)
 	}
 	for name, text := range map[string]string{
 		"坏 JSON":                `{`,
@@ -156,5 +158,55 @@ func TestParseVerdict(t *testing.T) {
 		if _, err := parseVerdict([]byte(text)); err == nil {
 			t.Fatalf("%s 应报错", name)
 		}
+	}
+}
+
+// TestVersionSentinels 离线校验哨兵语义：协议版本不兼容一律命中
+// ErrVersion；denied 仅固定标记 incompatible 命中、其余保持 false,nil；
+// 任何错误文案与返回值都不回显未信任的远端文本。
+func TestVersionSentinels(t *testing.T) {
+	marker := "UNTRUSTED-REMOTE-MARKER"
+	challenge := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xAB}, challengeSize))
+	for _, item := range []struct{ name, text string }{
+		{"挑战缺协议", `{"type":"challenge","challenge":"` + challenge + `"}`},
+		{"挑战旧版本", `{"type":"challenge","protocol":"` + marker + `","challenge":"` + challenge + `"}`},
+	} {
+		_, err := parseChallenge([]byte(item.text))
+		if !errors.Is(err, ErrVersion) {
+			t.Fatalf("%s 应命中 ErrVersion: %v", item.name, err)
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("%s 不得回显未信任文本: %v", item.name, err)
+		}
+	}
+	for _, item := range []struct{ name, text string }{
+		{"welcome 缺协议", `{"type":"welcome"}`},
+		{"welcome 旧版本", `{"type":"welcome","protocol":"` + marker + `"}`},
+	} {
+		_, err := parseVerdict([]byte(item.text))
+		if !errors.Is(err, ErrVersion) {
+			t.Fatalf("%s 应命中 ErrVersion: %v", item.name, err)
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("%s 不得回显未信任文本: %v", item.name, err)
+		}
+	}
+	// 格式错误同样只返回固定文案，不回显未信任文本。
+	if _, err := parseChallenge([]byte(`{"type":"response","response":"` + marker + `"}`)); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatalf("挑战类型不符应报固定错误且不回显: %v", err)
+	}
+	if _, err := parseVerdict([]byte(`{"type":"` + marker + `"}`)); err == nil || strings.Contains(err.Error(), marker) {
+		t.Fatalf("未知裁决应报固定错误且不回显: %v", err)
+	}
+	if accepted, err := parseVerdict([]byte(`{"type":"welcome","protocol":"nps/2","reason":{}}`)); !accepted || err != nil {
+		t.Fatalf("不相关的扩展字段不得改变原有握手结果: %v %v", accepted, err)
+	}
+	// denied 的任何 reason 文本都不进入返回值。
+	if accepted, err := parseVerdict([]byte(`{"type":"denied","reason":"` + marker + `"}`)); accepted || err != nil {
+		t.Fatalf("其它 reason 的 denied 应保持 false,nil: %v %v", accepted, err)
+	}
+	if ErrVersion.Error() == "" || ErrDenied.Error() == "" ||
+		strings.Contains(ErrVersion.Error(), marker) || strings.Contains(ErrDenied.Error(), marker) {
+		t.Fatal("哨兵错误应提供不含远端文本的固定文案")
 	}
 }

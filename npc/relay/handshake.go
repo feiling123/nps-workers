@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 )
 
@@ -24,6 +25,12 @@ const challengeSize = 32
 
 // handshakeProtocol 是握手三步消息必须携带的兼容版本（BUG-04）。
 const handshakeProtocol = "nps/2"
+
+// 诊断只使用固定文案，不回显远端的 protocol 或 reason。
+var (
+	ErrVersion = errors.New("协议版本不兼容")
+	ErrDenied  = errors.New("服务器拒绝连接")
+)
 
 // DeviceID 返回设备密钥 SHA256 前 16 字节的小写十六进制（32 个字符），
 // 与 R09 presence 约定一致。
@@ -54,11 +61,13 @@ type responseMessage struct {
 }
 
 // verdictMessage 是服务器的裁决，welcome 附带 role 字段（客户端忽略）；
-// denied 不要求 protocol。
+// denied 不要求 protocol，reason 只与固定标记 incompatible 比对，
+// 任何远端 reason 文本都不参与输出。
 type verdictMessage struct {
-	Type     string `json:"type"`
-	Protocol string `json:"protocol"`
-	Role     string `json:"role"`
+	Type     string          `json:"type"`
+	Protocol string          `json:"protocol"`
+	Role     string          `json:"role"`
+	Reason   json.RawMessage `json:"reason,omitempty"`
 }
 
 // parseChallenge 解析并校验挑战消息：type 为 challenge、protocol 为
@@ -70,7 +79,7 @@ func parseChallenge(text []byte) ([]byte, error) {
 		return nil, fmt.Errorf("挑战格式非法")
 	}
 	if message.Protocol != handshakeProtocol {
-		return nil, fmt.Errorf("版本不兼容：挑战 protocol 应为 %q，得到 %q", handshakeProtocol, message.Protocol)
+		return nil, fmt.Errorf("挑战：%w", ErrVersion)
 	}
 	challenge, err := base64.StdEncoding.DecodeString(message.Challenge)
 	if err != nil || len(challenge) != challengeSize {
@@ -93,7 +102,8 @@ func handshakeResponse(key, challenge []byte) []byte {
 }
 
 // parseVerdict 解析握手裁决：welcome 通过（protocol 必须为
-// handshakeProtocol），denied 拒绝（允许不带 protocol），其余非法。
+// handshakeProtocol），denied 拒绝（允许不带 protocol；reason 为固定
+// 标记 incompatible 时返回 ErrVersion，其余返回 false,nil），其余非法。
 func parseVerdict(text []byte) (bool, error) {
 	var message verdictMessage
 	if err := json.Unmarshal(text, &message); err != nil {
@@ -102,10 +112,15 @@ func parseVerdict(text []byte) (bool, error) {
 	switch message.Type {
 	case "welcome":
 		if message.Protocol != handshakeProtocol {
-			return false, fmt.Errorf("版本不兼容：welcome protocol 应为 %q，得到 %q", handshakeProtocol, message.Protocol)
+			return false, fmt.Errorf("裁决：%w", ErrVersion)
 		}
 		return true, nil
 	case "denied":
+		// 只识别已知的拒绝标记，忽略其他类型的扩展字段。
+		var reason string
+		if json.Unmarshal(message.Reason, &reason) == nil && reason == "incompatible" {
+			return false, ErrVersion
+		}
 		return false, nil
 	}
 	return false, fmt.Errorf("握手结果格式非法")
